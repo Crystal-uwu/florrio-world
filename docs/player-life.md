@@ -22,7 +22,7 @@ none ─────────────────────────
 - `kill` 只把身体标为非 alive，停止攻击/防御并记录死亡；旧输入仍以 `dead` 拒绝。
 - `respawn` 先删除旧尸体，再分配**新 LifeId**、新代际身体与新控制票据；旧 `LifeId` 的输入为 stale。
 - `disconnected` 释放控制但保留身体，允许重连；`voluntary`/`expired` 删除身体并进入 departed。
-- Abandon game 的空请求 `leave_run` 和死亡界面 Continue 的空请求 `continue_after_death` 均立即退出当前生命。返回 Ready 时清除实体投影与 follow，将 view flag 设为 4，保留 region/view、epoch 与可靠请求序号。Continue 随后发出的 `leave_run` 在主页仍会得到确认。再次点击 Ready 才创建新生命及 wire 代际。
+- Abandon game 的空请求 `leave_run` 可主动退出。死亡界面 Continue 的空请求 `continue_after_death` 仅在死亡后生效。装备 Soul Splitter 时，只要还有分身存活，Continue 就不会结束本局。主动退出或全部死亡后确认退出会一起清理所有分身，收圈保留退出前镜头跟随的花朵。返回 Ready 时清除实体投影与 follow，将 view flag 设为 4，保留 region/view、epoch 与可靠请求序号。Continue 随后发出的 `leave_run` 在主页仍会得到确认。再次点击 Ready 才创建新生命及 wire 代际。
 - 存活时点击 Abandon，原版 `52618cae` 的 `f1925` 在一秒内关闭视野，`f3969` 围绕花朵绘制收缩的圆。服务端立即让角色离场，继续确认请求，并向退出者更新退出时已可见的怪物位置和朝向。这些怪物在收圈期间保持正常更新频率，已离场的花朵不再参与战斗。
 - 花瓣先按离场前的公转速度继续运动。根据录屏中的圆圈大小，本版暂在约 250 毫秒后同时解除跟随、切换到 Ready 视图，并对原花朵和花瓣发送零血量与消失标志，由客户端绘制叉眼、放大和淡出。该投影不产生战斗死亡事件。
 - 普通世界中，死亡后点 Continue 或 Abandon 时，镜头持续跟随原地的零血花朵直到收圈结束，花朵不会再次放大淡出。按住 Alt 时，`f2421` 仍可标出未被跟随的花朵，包括存活退出时解除跟随后的自己。

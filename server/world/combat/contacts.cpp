@@ -232,7 +232,12 @@ void WorldInstance::resolve_contacts(double dt, const TickTasks& tasks) {
       hit.attacker = first->id;
       hit.owner = first_profile->owner;
       hit.attacker_life = source_life;
-      const double damage = attack_damage(*first_profile, orbiting_petal);
+      double damage = attack_damage(*first_profile, orbiting_petal);
+      if (first_profile->petal == Petal::plank &&
+          (second_profile->kind == EntityKind::petal ||
+           second_profile->kind == EntityKind::projectile)) {
+        damage *= 20;
+      }
       // Petal-Attraction-2 slot durability supports ten exchanges per contact
       // tick (Corn 145800 HP versus Dummy 810 damage); the current Multihitting
       // wiki also states the ten-hit limit. See petal-attraction2.md.
@@ -327,11 +332,16 @@ void WorldInstance::resolve_contacts(double dt, const TickTasks& tasks) {
           retaliation.owner = second_profile->owner;
           retaliation.attacker_life =
               second_profile->owner_life.valid() ? second_profile->owner_life : second->life;
-          const double retaliation_damage =
+          double retaliation_damage =
               enemy_player ? attack_damage(*second_profile,
                                            second_profile->kind == EntityKind::petal &&
                                                (second_profile->orbit || second_profile->web_flight))
                            : second_profile->damage;
+          if (second_profile->petal == Petal::plank &&
+              (first_profile->kind == EntityKind::petal ||
+               first_profile->kind == EntityKind::projectile)) {
+            retaliation_damage *= 20;
+          }
           retaliation.amount = durability_exchange
                                    ? -retaliation_damage
                                    : -contact_damage(*second_profile, retaliation_damage);

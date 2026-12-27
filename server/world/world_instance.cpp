@@ -306,10 +306,25 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
         value->name = next;
       }
     }
+    if (const auto parts = split_parts(account); parts.size() > 1) {
+      for (std::size_t idx = 1; idx < parts.size(); ++idx) {
+        names_[parts[idx]] = next;
+        if (const auto* part_player = players_.find_account(parts[idx])) {
+          if (auto* part_value = profile(part_player->body)) {
+            part_value->name = next;
+          }
+        }
+      }
+    }
   }
   pending_names_.clear();
   for (const auto& [account, level] : pending_levels_) {
     levels_[account] = level;
+    if (const auto parts = split_parts(account); parts.size() > 1) {
+      for (std::size_t idx = 1; idx < parts.size(); ++idx) {
+        levels_[parts[idx]] = level;
+      }
+    }
   }
   pending_levels_.clear();
   apply_pending_talents();
@@ -364,6 +379,7 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
     (void)apply_input({player.controller, player.life, held}, dt, true);
   }
   update_knockback(dt, tasks);
+  update_split_groups(dt);
   // Inputs and knockback precede phase-local broad phases, so refresh only
   // bodies moved by these two passes. The shared index is built lazily once and
   // then kept current by movement tracks plus spawn/erase hooks.

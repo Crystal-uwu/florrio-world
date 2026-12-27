@@ -205,6 +205,9 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
                            (mob.mob == Mob::worm && (brain.surface_at > 0 || !brain.underground)) ||
                            (mob.mob == Mob::sandstorm && mob.rarity >= Rarity::super &&
                             !mob.owner.valid()) ||
+                           // Idle Diggers still use LOD; once Corruption makes one hostile,
+                           // its active chase follows the full-rate combat path.
+                           (mob.mob == Mob::digger && mob.corrupted_digger) ||
                            mob.status.undead(elapsed_) || mob.mob == Mob::beetle_pharaoh;
     if (!full_rate && elapsed_ > brain.full_rate_until && !due(*body)) {
       brain.lod_pending_dt += dt;
@@ -214,6 +217,39 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
     brain.lod_pending_dt = 0;
     const auto& value = *brain.behavior;
     if (mob.mob == Mob::digger) {
+      if (!mob.corrupted_digger) {
+        if (!mob.digger_owner.valid() && !mob.owner.valid() &&
+            map_->map_id().starts_with("ant_hole")) {
+          core::AccountId first_alive;
+          core::LifeId first_life;
+          for (const auto& [account, player] : players_.present()) {
+            if (player.phase != sim::PlayerPhase::alive) continue;
+            if (!first_alive.valid()) {
+              first_alive = account;
+              first_life = player.life;
+            }
+            if (candidates.interactions.corrupted(player.life)) {
+              mob.digger_owner = account;
+              mob.digger_owner_life = player.life;
+              break;
+            }
+          }
+          if (!mob.digger_owner.valid() && first_alive.valid()) {
+            mob.digger_owner = first_alive;
+            mob.digger_owner_life = first_life;
+          }
+        }
+        const auto owner_account = mob.digger_owner.valid() ? mob.digger_owner : mob.owner;
+        if (owner_account.valid()) {
+          if (const auto* owner_player = players_.find_account(owner_account);
+              owner_player && owner_player->phase == sim::PlayerPhase::alive &&
+              candidates.interactions.corrupted(owner_player->life)) {
+            mob.corrupted_digger = true;
+            brain.target = {};
+            brain.aggro = false;
+          }
+        }
+      }
       brain.defensive =
           mob.health < mob.max_health * value.mechanic("defensiveHealthFraction", .05);
       DamageEvent decay;

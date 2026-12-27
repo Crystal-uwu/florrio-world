@@ -573,7 +573,25 @@ void WorldInstance::apply_unique_corruption_aura() {
         continue;
       }
       const double reach = aura_radius + source_profile->radius + other_flower->radius;
-      if ((other_body->position - source_body->position).squared_length() > reach * reach) {
+      bool in_aura = (other_body->position - source_body->position).squared_length() <= reach * reach;
+      if (!in_aura) {
+        for (const auto i : petal_indices(other.life)) {
+          const auto& slot = petal_slots_[i];
+          if (slot.kind != Petal::moon && slot.kind != Petal::wax) continue;
+          const auto* petal_body = store_.find(slot.entity);
+          const auto* petal_profile = profile(slot.entity);
+          if (!petal_body || !petal_body->alive || !petal_profile || petal_profile->health <= 0) {
+            continue;
+          }
+          const double petal_reach = aura_radius + source_profile->radius + petal_profile->radius;
+          if ((petal_body->position - source_body->position).squared_length() <=
+              petal_reach * petal_reach) {
+            in_aura = true;
+            break;
+          }
+        }
+      }
+      if (!in_aura) {
         continue;
       }
       other_flower->status.corrupted_until =

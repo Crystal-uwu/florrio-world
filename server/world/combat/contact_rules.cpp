@@ -83,10 +83,11 @@ bool invisible_ghost_blocked(const WorldInstance& world, const EntityProfile& a,
 }  // namespace
 
 bool InteractionRules::in_contact_index(const EntityProfile& value, bool bodies_only) {
-  // Wax can receive hits. Other ground effects only initiate them.
+  // Solid petals (Moon and Wax) can receive hits. Other ground effects only initiate them.
   if (value.kind == EntityKind::player || value.kind == EntityKind::mob ||
       value.health_owner.valid() ||
-      (value.kind == EntityKind::petal && value.petal == Petal::wax)) {
+      (value.kind == EntityKind::petal &&
+       (value.petal == Petal::wax || value.petal == Petal::moon))) {
     return true;
   }
   return !bodies_only && value.kind != EntityKind::drop &&
@@ -131,7 +132,7 @@ InteractionRules::Source InteractionRules::contact_source(const sim::Body& body,
       role = Source::flower;
       break;
     case EntityKind::mob:
-      if (value.mob == Mob::gambler) {
+      if (value.mob == Mob::gambler || value.corrupted_digger) {
         role = Source::gambler;
       } else if (is_friendly_body(value)) {
         role = Source::summon;
@@ -227,7 +228,7 @@ InteractionRules::damage_contact(Source role, const sim::Body& body, const Entit
     case Source::gambler:
       if (!hostile_projectile &&
           (!is_hostile_mob_body(target) || !combat_mob(target) ||
-           (target.mob == Mob::gambler && other.id < body.id))) {
+           ((target.mob == Mob::gambler || target.corrupted_digger) && other.id < body.id))) {
         return {};
       }
       break;
@@ -291,7 +292,9 @@ InteractionRules::damage_contact(Source role, const sim::Body& body, const Entit
     return {};
   }
   if (orbiting(source) && source.petal == Petal::lightning && target.kind != EntityKind::mob &&
-      target.kind != EntityKind::player) {
+      target.kind != EntityKind::player &&
+      !(target.kind == EntityKind::petal &&
+        (target.petal == Petal::moon || target.petal == Petal::wax))) {
     return {};
   }
   if (source.petal == Petal::glass && source.contact_cooldowns.contains(other.id)) {

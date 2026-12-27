@@ -97,6 +97,7 @@ struct Client {
     std::string name;
     std::uint32_t petal_owner{};
     std::uint32_t follow{};
+    std::vector<std::uint32_t> split_entities;
     std::uint32_t counter{};
     float x{}, y{}, radius{}, zoom{1}, orbit_speed{};
     float camera_x{}, camera_y{};
@@ -108,7 +109,7 @@ struct Client {
     std::uint32_t mob_type{}, petal_type{}, projectile_source{}, projectile_attachment{}, drop_count{};
     std::uint32_t segment_leader{};
     std::uint32_t death_source_variant{}, death_source_value{};
-    std::uint8_t mob_flags{}, projectile_type{}, shield{}, native_web_flags{};
+    std::uint8_t mob_flags{}, projectile_type{}, shield{}, native_web_flags{}, flower_skin{};
     std::uint8_t gaze{}, render_layer{}, style_flags{}, health{}, health_flags{}, collected{}, mob_state{};
     std::uint8_t view_flags{};
     std::uint8_t petal_slot{}, petal_health{}, petal_flags{};
@@ -140,6 +141,7 @@ struct Client {
   std::optional<wire::ShopOffers> locked_shop;
   std::uint16_t visited_main_maps{};
   wire::PlayerSettings settings;
+  wire::TalentBits profile_talents{};
   std::uint64_t profiles{};
   std::vector<std::array<std::uint32_t, 3>> pickup_notices;
   std::vector<std::array<std::uint32_t, 5>> craft_results;
@@ -433,9 +435,26 @@ struct Client {
         case entity_field::monotonic_milliseconds:
           entity.monotonic_time = reader.f64();
           break;
+        case 7u:
+          entity.flower_skin = reader.u8();
+          break;
         case entity_field::view_follow:
           entity.follow = reader.u32();
           break;
+        case 48u: {
+          entity.split_entities.clear();
+          const auto count = reader.varuint();
+          if (count > 0) {
+            entity.split_entities.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+              const auto tag = reader.varuint();
+              require(tag == (1u ^ tags::xor_mask), "Unexpected split entity tag");
+              entity.split_entities.push_back(reader.u32());
+            }
+            require(reader.varuint() == tags::end, "Split entity list terminator changed");
+          }
+          break;
+        }
         case entity_field::position_y:
           entity.y = reader.f32();
           break;
@@ -611,7 +630,8 @@ struct Client {
                     (wire::protocol::profile::talents ^ wire::protocol::profile::tag_xor) &&
                 profile.varuint() == 14,
             "Profile must supply the native talent bitset");
-    (void)profile.take(14);
+    const auto talents = profile.take(profile_talents.size());
+    std::copy(talents.begin(), talents.end(), profile_talents.begin());
     std::uint32_t tag = wire::protocol::profile::talents;
     for (;;) {
       const auto delta = profile.varuint() ^ wire::protocol::profile::tag_xor;
@@ -5368,6 +5388,630 @@ void ankh_teleport_camera_sync(const std::filesystem::path& path) {
                   observer.snapped_transforms.end(),
           "Other observers must still receive snap_transform for the teleported flower");
 }
+
+void auto_switch_talents_and_hide_low_rarity_drops(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  auto world = florr::test::empty_world();
+  app::Sessions sessions(guests, &world);
+  Client client(sessions);
+  const auto identity = guests.identify("").token;
+  guests.record_mob_defeat(identity, "seed-xp", 1, 0, 50000000);
+  require(guests.pickup(identity, "seed-rose", 5, 0, 6).committed, "Seed roses");
+  client.identify(identity);
+  client.send(requests({{1, client_command::ready, {1}}}));
+  advance(world, client);
+  const auto body = world.players().find_account(client.session.account())->body;
+  const auto origin = world.bodies().find(body)->position;
+
+  // Spawn Epic (below Legendary), Legendary, and Mythic drops nearby.
+  world.spawn_drop(w::Petal::basic, w::Rarity::epic, origin + core::Vec2{220, 0},
+                   client.session.account(), 11);
+  world.spawn_drop(w::Petal::basic, w::Rarity::legendary, origin + core::Vec2{240, 0},
+                   client.session.account(), 12);
+  world.spawn_drop(w::Petal::basic, w::Rarity::mythic, origin + core::Vec2{260, 0},
+                   client.session.account(), 13);
+  advance(world, client);
+  const auto has_drop = [&](std::uint32_t count) {
+    return std::ranges::any_of(client.entities, [&](const auto& entry) {
+      return entry.second.drop && entry.second.drop_count == count;
+    });
+  };
+  require(has_drop(11) && has_drop(12) && has_drop(13),
+          "All drop rarities must be visible before hiding drops below Legendary");
+
+  require(sessions.set_ui_preferences(identity, std::nullopt, true),
+          "Enable hide_low_rarity_drops");
+  advance(world, client);
+  require(!has_drop(11) && has_drop(12) && has_drop(13),
+          "Hiding drops below Legendary must hide Epic while keeping Legendary and Mythic visible");
+
+  require(sessions.set_ui_preferences(identity, std::nullopt, false),
+          "Disable hide_low_rarity_drops");
+  advance(world, client);
+  require(has_drop(11) && has_drop(12) && has_drop(13),
+          "Disabling hide_low_rarity_drops must immediately restore Epic drops");
+
+  // Save Talent Preset 0 = 6 slots + Health 1/2 ({7, 12, 13}) and Preset 1 = Reload 1/2 ({32, 33}).
+  require(guests.save_talent_preset(identity, 0, florr::core::TalentSet{7, 12, 13}, false) &&
+              guests.save_talent_preset(identity, 1, florr::core::TalentSet{32, 33}, false),
+          "Seed two talent presets");
+  const auto applied = sessions.mutate_talent_preset(identity, "load", 0);
+  require(applied.ok && applied.active_slot == 0 &&
+              guests.talents(identity) == florr::core::TalentSet{7, 12, 13},
+          "Loading talent preset 0 via session API must apply immediately");
+  advance(world, client);
+  require(guests.equipment_slots(identity) == 6, "Preset 0 must unlock 6 equipment slots");
+
+  // Enable auto_switch_talents and switch loadouts via native select_loadout.
+  require(sessions.set_ui_preferences(identity, true, std::nullopt),
+          "Enable auto_switch_talents");
+  auto selection = [](std::uint8_t index, const wire::Equipment& equipment) {
+    wire::Writer fields;
+    fields.u8(index);
+    for (const auto& item : equipment) {
+      fields.varuint(item.type);
+      if (item.type) fields.u8(item.rarity);
+    }
+    return fields.bytes;
+  };
+  wire::Equipment eq1{};
+  eq1[0] = {5, 0};
+  client.send(requests({{2, client_command::select_loadout, selection(1, eq1)}}));
+  advance(world, client);
+  require(guests.talents(identity) == florr::core::TalentSet{32, 33} &&
+              guests.ui_preferences(identity).active_talent_preset == 1 &&
+              guests.equipment_slots(identity) == 5,
+          "Switching to Loadout 1 must auto-switch to Talent Preset 1");
+
+  // Switching back to Loadout 0 with a 6th petal in slot 5 must unlock slot 5 via Preset 0 FIRST.
+  wire::Equipment eq0{};
+  for (std::size_t i = 0; i < 6; ++i) eq0[i] = {5, 0};
+  client.send(requests({{3, client_command::select_loadout, selection(0, eq0)}}));
+  advance(world, client);
+  require(guests.talents(identity) == florr::core::TalentSet{7, 12, 13} &&
+              guests.ui_preferences(identity).active_talent_preset == 0 &&
+              guests.equipment_slots(identity) == 6 &&
+              guests.equipment(identity).size() == 6,
+          "Switching to Loadout 0 must restore 6-slot Talent Preset 0 before equipping all 6 petals");
+}
+
+void soul_splitter_exit() {
+  florr::store::Guests guests(":memory:");
+  w::WorldInstance world(core::WorldInstanceId(703), garden(), 703, content_catalog());
+  world.enqueue_fixture("empty");
+  world.step(0.05);
+  app::Sessions sessions(guests, &world);
+  Client client(sessions);
+  client.identify();
+  const auto account = client.session.account();
+  const auto splitter = w::client_petal(w::Petal::splitter);
+  guests.record_mob_defeat(client.identity, "split-exit-xp", 1, 0, 500000);
+  require(guests.pickup(client.identity, "split-exit", splitter, 7, 1).committed,
+          "Prepare a Super Soul Splitter for the exit test");
+  sessions.refresh_admin_profile(client.identity);
+  const auto slot = wire::Writer{}.u8(0).varuint(splitter).u8(7).bytes;
+  std::uint32_t seq = 1;
+  client.send(requests({{seq++, client_command::equip_from_inventory, slot}}));
+  const auto enter = [&] {
+    client.send(requests({{seq++, client_command::ready, {1}}}));
+    advance(world, client);
+    advance(world, client);
+    require(world.split_parts(account).size() == 2, "Ready must create exactly two halves");
+    const auto primary = client.entities.at(32770).follow;
+    client.send(requests({{seq++, client_command::assign_secondary, slot}}));
+    advance(world, client);
+    const auto secondary = client.entities.at(32770).follow;
+    require(secondary && secondary != primary && client.entities.at(secondary).player,
+            "Switch the camera to the second half before exiting");
+    return secondary;
+  };
+
+  const auto living = enter();
+  client.send(requests({{seq++, client_command::leave_run, {}}}));
+  advance(world, client);
+  require(!client.diagnostic().at("playing").as_bool() && world.split_parts(account).empty() &&
+              world.players().live_count() == 0 && client.entities.at(32770).follow == living &&
+              client.entities.at(living).health > 0,
+          "Abandon must withdraw both halves and close over the active live flower");
+
+  const auto corpse = enter();
+  require(!client.entities.contains(living), "Early Ready must clear the prior split view");
+  const auto parts = world.split_parts(account);
+  world.enqueue_kill(world.players().find_account(parts[1])->life);
+  advance(world, client);
+  client.send(requests({{seq++, client_command::continue_after_death, {}}}));
+  advance(world, client);
+  require(client.request_ack == seq - 1 && client.diagnostic().at("playing").as_bool() &&
+              world.split_parts(account).size() == 2 &&
+              world.players().find_account(parts[0])->phase == sim::PlayerPhase::alive &&
+              client.entities.at(32770).follow == corpse && client.entities.at(corpse).health == 0,
+          "Continue on the dead selected half must preserve a living sibling");
+
+  world.enqueue_kill(world.players().find_account(parts[0])->life);
+  advance(world, client);
+  client.send(requests({{seq++, client_command::continue_after_death, {}}}));
+  advance(world, client);
+  require(!client.diagnostic().at("playing").as_bool() && world.split_parts(account).empty() &&
+              client.entities.at(32770).follow == corpse && client.entities.at(corpse).health == 0 &&
+              !(client.entities.at(corpse).style_flags & 1),
+          "After both halves die Continue must close over the selected corpse without a second fade");
+  client.send(requests({{seq++, client_command::leave_run, {}}}));
+  advance(world, client);
+  require(client.request_ack == seq - 1 && client.entities.at(32770).follow == corpse &&
+              world.players().live_count() == 0,
+          "The trailing leave request must not interrupt the split death iris");
+}
+
+void soul_splitter_talent_preset(const std::filesystem::path& database) {
+  florr::store::Guests guests(database);
+  w::WorldInstance world(core::WorldInstanceId(702), garden(), 702, content_catalog());
+  world.enqueue_fixture("empty");
+  world.step(0.05);
+  app::Sessions sessions(guests, &world);
+  Client client(sessions);
+  client.identify();
+  const auto splitter_type = w::client_petal(w::Petal::splitter);
+  const auto rose_type = w::client_petal(w::Petal::rose);
+  guests.record_mob_defeat(client.identity, "splitter-preset-xp", 1, 0, 500000);
+  require(guests.pickup(client.identity, "splitter-preset", splitter_type, 7, 1).committed &&
+              guests.pickup(client.identity, "splitter-preset-rose", rose_type, 7, 1).committed &&
+              guests.save_talent_preset(client.identity, 0, core::TalentSet{7}, false),
+          "Prepare Soul Splitter and a six-slot talent preset");
+  sessions.refresh_admin_profile(client.identity);
+  std::uint32_t sequence = 1;
+  client.send(requests({
+      {sequence++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
+      {sequence++, client_command::ready, {1}},
+  }));
+  advance(world, client);
+  advance(world, client);
+  const auto account = client.session.account();
+  const auto parts = world.split_parts(account);
+  require(parts.size() == 2 && world.talent_stats(parts[0]).slots == 5 &&
+              world.talent_stats(parts[1]).slots == 5,
+          "Soul Splitter preset test must begin with two five-slot flowers");
+  const auto cycle = [&] {
+    client.send(requests({{sequence++, client_command::assign_secondary,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
+    advance(world, client);
+  };
+  cycle();
+  client.send(requests({{sequence++, client_command::buy_talent,
+                         wire::Writer{}.varuint(12).bytes}}));
+  advance(world, client);
+  require(world.player_talents(parts[0]).empty() &&
+              world.player_talents(parts[1]) == core::TalentSet{12},
+          "Only the controlled sibling must gain Health 1");
+
+  const auto loaded = sessions.mutate_talent_preset(client.identity, "load", 0);
+  require(loaded.ok && loaded.active_slot == 0, "Load primary flower talent preset");
+  advance(world, client);
+  require(world.player_talents(parts[0]) == core::TalentSet{7} &&
+              world.talent_stats(parts[0]).slots == 6 &&
+              world.player_talents(parts[1]) == core::TalentSet{12} &&
+              world.talent_stats(parts[1]).slots == 5,
+          "Loading a preset while controlling a sibling must update only the primary flower");
+  cycle();
+  client.send(requests({{sequence++, client_command::equip_from_inventory,
+                         wire::Writer{}.u8(5).varuint(rose_type).u8(7).bytes}}));
+  advance(world, client);
+  const auto primary_handle = client.entities.at(32770).follow;
+  require(world.player_talents(parts[0]) == core::TalentSet{7} &&
+              world.talent_stats(parts[0]).slots == 6 &&
+              world.loadout(parts[0])->at(5).kind == w::Petal::rose &&
+              client.entities.at(primary_handle).equipment[5] == wire::EquippedPetal{rose_type, 7},
+          "Switching to the primary flower must retain the loaded preset and allow its sixth petal");
+  cycle();
+  require(world.player_talents(parts[0]) == core::TalentSet{7} &&
+              world.player_talents(parts[1]) == core::TalentSet{12} &&
+              world.talent_stats(parts[1]).slots == 5 &&
+              world.loadout(parts[0])->at(5).kind == w::Petal::rose &&
+              world.loadout(parts[1])->at(5).kind == w::Petal::none,
+          "Switching back must preserve the primary preset and the sibling's independent five-slot build");
+
+  require(guests.save_talent_preset(client.identity, 1, core::TalentSet{}, false) &&
+              sessions.set_ui_preferences(client.identity, true, std::nullopt),
+          "Prepare a five-slot preset and enable loadout talent auto-switching");
+  const auto select_loadout = [&](std::uint8_t index, bool six_slots) {
+    wire::Equipment equipment{};
+    equipment[0] = {splitter_type, 7};
+    if (six_slots) equipment[5] = {rose_type, 7};
+    wire::Writer selection;
+    selection.u8(index);
+    for (const auto& item : equipment) {
+      selection.varuint(item.type);
+      if (item.type) selection.u8(item.rarity);
+    }
+    client.send(requests({{sequence++, client_command::select_loadout, selection.bytes}}));
+    advance(world, client);
+  };
+  const auto primary_has_preset = [&](const core::TalentSet& talents, std::size_t slots,
+                                      int preset) {
+    return world.split_parts(account).size() == 2 &&
+           guests.ui_preferences(client.identity).active_talent_preset == preset &&
+           world.player_talents(parts[0]) == talents &&
+           world.talent_stats(parts[0]).slots == slots &&
+           world.player_talents(parts[1]) == core::TalentSet{12} &&
+           world.talent_stats(parts[1]).slots == 5 &&
+           world.loadout(parts[0])->at(0).kind == w::Petal::splitter;
+  };
+  cycle();
+  select_loadout(1, false);
+  require(primary_has_preset({}, 5, 1),
+          "The split primary must auto-switch to its five-slot loadout preset");
+  select_loadout(0, true);
+  require(primary_has_preset(core::TalentSet{7}, 6, 0) &&
+              world.loadout(parts[0])->at(5).kind == w::Petal::rose,
+          "The split primary must unlock its sixth slot before applying a six-slot loadout");
+  select_loadout(1, false);
+  require(primary_has_preset({}, 5, 1) &&
+              world.loadout(parts[0])->at(5).kind == w::Petal::none,
+          "Returning to a five-slot loadout must preserve the sibling's independent talents");
+
+  select_loadout(0, true);
+  client.send(requests({{sequence++, client_command::swap_equipment,
+                         wire::Writer{}.u8(0).varuint(splitter_type).u8(7)
+                             .u8(5).varuint(rose_type).u8(7).bytes}}));
+  advance(world, client);
+  require(world.split_parts(account).size() == 2 &&
+              world.loadout(parts[0])->at(5).kind == w::Petal::splitter,
+          "Moving Soul Splitter to the unlocked sixth primary slot must preserve the split");
+  const auto pickup_notices = client.pickup_notices.size();
+  require(guests.pickup(client.identity, "splitter-unacked-notice", 1, 0, 1).committed,
+          "Prepare an unacknowledged pickup notice before merging split flowers");
+  client.publish(false);
+  require(client.pickup_notices.size() == pickup_notices + 1 &&
+              !guests.pending_pickups(client.identity).empty(),
+          "The pickup notice must be sent without acknowledging its durable delivery");
+  require(sessions.mutate_talent_preset(client.identity, "load", 1).ok,
+          "Load a five-slot preset while Soul Splitter occupies the sixth slot");
+  world.step(0.05);
+  client.publish(false);
+  const auto profiles_after_unsplit = client.profiles;
+  world.step(0.05);
+  client.publish(false);
+  require(world.split_parts(account).empty() &&
+              client.entities.at(32770).split_entities.empty() &&
+              world.talent_stats(account).slots == 5 &&
+              std::ranges::none_of(*world.loadout(account), [](const auto& petal) {
+                return petal.kind == w::Petal::splitter;
+              }),
+          "Shrinking away the primary Soul Splitter slot must merge all sibling flowers");
+  require(client.profiles > profiles_after_unsplit &&
+              std::ranges::all_of(client.profile_talents, [](auto bits) { return bits == 0; }) &&
+              client.pickup_notices.size() == pickup_notices + 1,
+          "The post-merge primary profile must refresh without duplicating an unacknowledged pickup notice");
+  client.receipt(client.tick);
+  require(guests.pending_pickups(client.identity).empty(),
+          "The final receipt must acknowledge the retained pickup notice");
+}
+
+void soul_splitter_mechanics(const std::filesystem::path& database) {
+  florr::store::Guests guests(database);
+  w::WorldInstance world(core::WorldInstanceId(701), garden(), 701, content_catalog());
+  world.enqueue_fixture("empty");
+  world.step(0.05);
+  app::Sessions sessions(guests, &world);
+  sessions.configure_rewards(world);
+
+  Client player_a(sessions), player_b(sessions);
+  player_a.identify();
+  player_b.identify();
+  player_a.receipt(player_a.tick);
+  player_b.receipt(player_b.tick);
+
+  const auto splitter_type = w::client_petal(w::Petal::splitter);
+  const auto rose_type = w::client_petal(w::Petal::rose);
+  const auto mimic_type = w::client_petal(w::Petal::mimic);
+  const auto ygg_type = w::client_petal(w::Petal::yggdrasil);
+  const auto mark_type = w::client_petal(w::Petal::mark);
+
+  // Give player A level-50 XP, 1 Super Splitter, 1 Eternal Splitter, 2 Roses, 1 Mimic, 1 Yggdrasil.
+  // Give player B level-50 XP (compatible squad level!) and 1 Super Dark Mark.
+  guests.record_mob_defeat(player_a.identity, "splitter-xp-a", 1, 0, 500000);
+  guests.record_mob_defeat(player_b.identity, "splitter-xp-b", 1, 0, 500000);
+  require(guests.pickup(player_a.identity, "splitter-super", splitter_type, 7, 1).committed,
+          "Grant Super Splitter");
+  require(guests.pickup(player_a.identity, "splitter-eternal", splitter_type, 8, 1).committed,
+          "Grant Eternal Splitter");
+  require(guests.pickup(player_a.identity, "splitter-roses", rose_type, 7, 2).committed,
+          "Grant Roses");
+  require(guests.pickup(player_a.identity, "splitter-mimic", mimic_type, 7, 1).committed,
+          "Grant Mimic");
+  require(guests.pickup(player_a.identity, "splitter-ygg", ygg_type, 7, 1).committed,
+          "Grant Yggdrasil");
+  require(guests.pickup(player_b.identity, "splitter-mark", mark_type, 7, 1).committed,
+          "Grant Dark Mark");
+  sessions.refresh_admin_profile(player_a.identity);
+  sessions.refresh_admin_profile(player_b.identity);
+
+  std::uint32_t seq_a = 1;
+  std::uint32_t seq_b = 1;
+  player_a.send(requests({
+      {seq_a++, client_command::nickname, wire::Writer{}.cstring("SplitAlpha").bytes},
+      {seq_a++, client_command::ready, {1}},
+  }));
+  player_b.send(requests({
+      {seq_b++, client_command::nickname, wire::Writer{}.cstring("SplitBeta").bytes},
+      {seq_b++, client_command::ready, {1}},
+  }));
+  const auto step_both = [&] {
+    world.step(0.04);
+    player_a.publish();
+    player_b.publish();
+    player_a.receipt(player_a.tick);
+    player_b.receipt(player_b.tick);
+  };
+  step_both();
+  step_both();
+
+  // Form a squad first so we verify equipping Soul Splitter leaves the squad.
+  player_a.send(requests({{seq_a++, client_command::squad_invite,
+                           wire::Writer{}.cstring("SplitBeta").bytes}}));
+  player_b.send(requests({{seq_b++, client_command::squad_accept, {}}}));
+  step_both();
+
+  // 1. Equip Super Soul Splitter in slot 0 -> splits into 2 parts + projects field 48.
+  player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
+  step_both();
+  step_both();
+  const auto acc_a = player_a.session.account();
+  const auto parts_2 = world.split_parts(acc_a);
+  require(parts_2.size() == 2, "Super Soul Splitter must split into exactly 2 parts");
+  const auto& view_a = player_a.entities.at(32770);
+  require(view_a.split_entities.size() == 1 &&
+              view_a.follow != 0 &&
+              view_a.split_entities[0] != view_a.follow,
+          "Native view field 48 must publish only the non-followed sibling handle for Super Splitter");
+  const auto handle_part0 = view_a.follow;
+  const auto handle_part1 = view_a.split_entities[0];
+  require(player_a.entities.at(handle_part0).flower_skin == 9 &&
+              player_a.entities.at(handle_part1).flower_skin == 10,
+          "Super Soul Splitter must set native field 7 skins 9 and 10 for its two fractured halves");
+
+  // Squad invites in both directions must fail with native localized keys 538 & 539.
+  player_a.localized_notices.clear();
+  player_b.localized_notices.clear();
+  player_a.send(requests({{seq_a++, client_command::squad_invite,
+                           wire::Writer{}.cstring("SplitBeta").bytes}}));
+  player_b.send(requests({{seq_b++, client_command::squad_invite,
+                           wire::Writer{}.cstring("SplitAlpha").bytes}}));
+  step_both();
+  require(std::ranges::any_of(player_a.localized_notices, [](const auto& n) {
+            return n.first == wire::chat_key_id("Chat/Squad/Error/SplittedCannotSquad");
+          }),
+          "Split player inviting to squad must receive SplittedCannotSquad (538)");
+  require(std::ranges::any_of(player_b.localized_notices, [](const auto& n) {
+            return n.first == wire::chat_key_id("Chat/Squad/Error/CannotInviteSplitted");
+          }),
+          "Inviting a split player to squad must receive CannotInviteSplitted (539)");
+
+  // 2. Equip Mimic in slot 1 (after Splitter in slot 0) -> Mimic must NOT copy Splitter.
+  player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
+                           wire::Writer{}.u8(1).varuint(mimic_type).u8(7).bytes}}));
+  step_both();
+  {
+    bool mimic_stayed_mimic = false;
+    const auto p0_life = world.players().find_account(parts_2[0])->life;
+    for (const auto& petal : world.petal_states()) {
+      if (petal.owner_life == p0_life && petal.loadout_slot == 1) {
+        require(petal.kind == w::Petal::mimic, "Mimic must not copy Soul Splitter");
+        mimic_stayed_mimic = true;
+      }
+    }
+    require(mimic_stayed_mimic, "Mimic petal slot must remain active as Mimic");
+  }
+
+  // 3. Equip both owned Roses on Part 0 (slots 1 & 2), then click Splitter (assign_secondary) ->
+  //    control switches to Part 1 while handles remain stable.
+  player_a.send(requests({
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(2).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::assign_secondary,
+       wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
+  }));
+  step_both();
+  require(player_a.entities.at(32770).follow == handle_part1 &&
+              player_a.entities.at(32770).split_entities.size() == 1 &&
+              player_a.entities.at(32770).split_entities[0] == handle_part0,
+          "Clicking equipped Splitter must switch view_follow to Part 1 and list only Part 0 in field 48");
+
+  // 4. Shared inventory pool: Part 1 cannot equip a 3rd Rose when only 2 are owned.
+  player_a.notices.clear();
+  player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
+                           wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes}}));
+  step_both();
+  require(std::ranges::any_of(player_a.notices, [](const auto& m) {
+            return m.find("item-not-available") != std::string::npos;
+          }),
+          "Shared inventory must reject exceeding owned count across split parts");
+
+  // Independent talents: buy health1 (12) on Part 1 only.
+  player_a.send(requests({{seq_a++, client_command::buy_talent, wire::Writer{}.varuint(12).bytes}}));
+  step_both();
+  require(world.player_talents(parts_2[1]).contains(12) &&
+              !world.player_talents(parts_2[0]).contains(12),
+          "Each split flower must maintain independent talents");
+
+  // Move Part 1 right with input -> Part 1 moves while Part 0 remains stationary.
+  const auto p0_pos_before = world.bodies().find(world.players().find_account(parts_2[0])->body)->position;
+  const auto p1_pos_before = world.bodies().find(world.players().find_account(parts_2[1])->body)->position;
+  player_a.send(requests({{seq_a++, client_command::input, input(0.0f, 100.0f, 0)}}));
+  for (int i = 0; i < 6; ++i) step_both();
+  const auto p0_pos_after = world.bodies().find(world.players().find_account(parts_2[0])->body)->position;
+  const auto p1_pos_after = world.bodies().find(world.players().find_account(parts_2[1])->body)->position;
+  require(p1_pos_after.x > p1_pos_before.x + 20.0 &&
+              std::abs(p0_pos_after.x - p0_pos_before.x) < 1.0,
+          "Input must move only the active split flower");
+
+  // Cycle back to Part 0 via equip_from_inventory on Splitter.
+  player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
+  step_both();
+  require(player_a.entities.at(32770).follow == handle_part0,
+          "Selecting Splitter again from inventory must cycle control back to Part 0");
+
+  // Free 1 Rose on Part 0, switch to Part 1, and equip 1 Rose on Part 1 -> succeeds!
+  player_a.send(requests({
+      {seq_a++, client_command::unequip_to_inventory,
+       wire::Writer{}.u8(2).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::assign_secondary,
+       wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
+  }));
+  step_both();
+  require(world.loadout(parts_2[1]) && (*world.loadout(parts_2[1]))[1].kind == w::Petal::rose,
+          "Part 1 must be able to equip a petal once shared inventory has a spare copy");
+
+  // 5. Tether auto-follow: pull Part 0 far away from active Part 1 (> 1200u) -> Part 0 follows.
+  {
+    auto* p0_body = world.bodies().find(world.players().find_account(parts_2[0])->body);
+    auto* p1_body = world.bodies().find(world.players().find_account(parts_2[1])->body);
+    p0_body->position = p1_body->position + core::Vec2{2000.0, 0.0};
+    const double initial_dist = (p0_body->position - p1_body->position).length();
+    for (int i = 0; i < 15; ++i) step_both();
+    const double pulled_dist = (world.bodies().find(world.players().find_account(parts_2[0])->body)->position -
+                                world.bodies().find(world.players().find_account(parts_2[1])->body)->position)
+                                   .length();
+    require(pulled_dist < initial_dist - 200.0,
+            "Split part beyond max tether distance must automatically follow");
+  }
+
+  // 6. Mutual revival: switch to Part 0, equip Yggdrasil, wait for Yggdrasil reload (100s),
+  //    place near Part 1, kill Part 1 -> Part 0's Yggdrasil revives Part 1!
+  player_a.send(requests({
+      {seq_a++, client_command::assign_secondary,
+       wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(2).varuint(ygg_type).u8(7).bytes},
+  }));
+  step_both();
+  {
+    for (int i = 0; i < 220; ++i) world.step(0.5);
+    auto* p0_body = world.bodies().find(world.players().find_account(parts_2[0])->body);
+    auto* p1_body = world.bodies().find(world.players().find_account(parts_2[1])->body);
+    p1_body->position = p0_body->position + core::Vec2{60.0, 0.0};
+    world.enqueue_kill(world.players().find_account(parts_2[1])->life);
+    bool revived = false;
+    for (int i = 0; i < 60; ++i) {
+      world.step(0.1);
+      if (const auto* rec = world.players().find_account(parts_2[1]);
+          rec && rec->phase == sim::PlayerPhase::alive) {
+        revived = true;
+        break;
+      }
+    }
+    step_both();
+    require(revived, "Living split half with Yggdrasil must revive its dead sibling half");
+  }
+
+  // 7. Dark Mark on secondary Part 1 sends the entire base account to Hel.
+  player_b.send(requests({{seq_b++, client_command::equip_from_inventory,
+                           wire::Writer{}.u8(0).varuint(mark_type).u8(7).bytes}}));
+  player_a.send(requests({{seq_a++, client_command::unequip_to_inventory,
+                           wire::Writer{}.u8(2).varuint(ygg_type).u8(7).bytes}}));
+  step_both();
+  {
+    for (int i = 0; i < 20; ++i) world.step(0.5);
+    auto* p0_body = world.bodies().find(world.players().find_account(parts_2[0])->body);
+    auto* p1_body = world.bodies().find(world.players().find_account(parts_2[1])->body);
+    auto* pb_body = world.bodies().find(world.players().find_account(player_b.session.account())->body);
+    p1_body->position = p0_body->position + core::Vec2{120.0, 0.0};
+    pb_body->position = p1_body->position + core::Vec2{50.0, 0.0};
+    world.enqueue_kill(world.players().find_account(parts_2[1])->life);
+    bool marked_owner = false;
+    for (int i = 0; i < 120; ++i) {
+      world.step(0.1);
+      for (const auto& req : world.take_mark_requests()) {
+        if (req.account == acc_a) {
+          marked_owner = true;
+          break;
+        }
+      }
+      if (marked_owner) break;
+    }
+    step_both();
+    require(marked_owner, "Dark Marking a secondary split part must emit MarkRequest for base account");
+  }
+
+  // 8. Fresh run with Eternal Soul Splitter in non-zero slot 3 -> 3 split parts with matching
+  //    default Splitter slot, smooth camera glide + held movement carryover, cycle 0->1->2->0,
+  //    and clean unsplit (verified under both live and --frozen publication).
+  player_a.send(requests({{seq_a++, client_command::leave_run, {}}}));
+  step_both();
+  step_both();
+  player_a.send(requests({
+      {seq_a++, client_command::unequip_to_inventory,
+       wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(3).varuint(splitter_type).u8(8).bytes},
+      {seq_a++, client_command::ready, {1}},
+  }));
+  step_both();
+  step_both();
+  const auto parts_3 = world.split_parts(acc_a);
+  require(parts_3.size() == 3, "Eternal Soul Splitter must split into 3 parts");
+  require(world.loadout(parts_3[1]) && (*world.loadout(parts_3[1]))[3].kind == w::Petal::splitter &&
+              (*world.loadout(parts_3[1]))[0].kind == w::Petal::none &&
+              world.loadout(parts_3[2]) && (*world.loadout(parts_3[2]))[3].kind == w::Petal::splitter,
+          "Sibling split parts must place Soul Splitter in the same slot as the main flower");
+  const auto& view_3 = player_a.entities.at(32770);
+  require(view_3.split_entities.size() == 2 && view_3.follow != 0 &&
+              view_3.split_entities[0] != view_3.follow &&
+              view_3.split_entities[1] != view_3.follow &&
+              view_3.split_entities[0] != view_3.split_entities[1],
+          "Eternal Soul Splitter must publish only the 2 non-followed sibling handles in view field 48");
+  const auto h0 = view_3.follow;
+  const auto h1 = view_3.split_entities[0];
+  const auto h2 = view_3.split_entities[1];
+  require(player_a.entities.at(h0).flower_skin == 11 &&
+              player_a.entities.at(h1).flower_skin == 12 &&
+              player_a.entities.at(h2).flower_skin == 13,
+          "Eternal Soul Splitter must set native field 7 skins 11, 12, and 13 for its three fractured thirds");
+  // Hold movement right on Part 0, then switch to Part 1 -> Part 1 must inherit held motion cleanly.
+  const auto part1_before_switch =
+      world.bodies().find(world.players().find_account(parts_3[1])->body)->position;
+  player_a.send(requests({{seq_a++, client_command::input, input(0.0f, 100.0f, 0)}}));
+  step_both();
+  player_a.send(requests({{seq_a++, client_command::assign_secondary,
+                           wire::Writer{}.u8(3).varuint(splitter_type).u8(8).bytes}}));
+  for (int i = 0; i < 4; ++i) step_both();
+  const auto part1_after_switch =
+      world.bodies().find(world.players().find_account(parts_3[1])->body)->position;
+  require(part1_after_switch.x > part1_before_switch.x + 10.0,
+          "Switching split parts while holding movement must continue moving the newly controlled body");
+  require(player_a.entities.at(32770).follow == h1 &&
+              player_a.entities.at(32770).split_entities == std::vector<std::uint32_t>({h0, h2}),
+          "First click on Eternal Splitter must select part 1 and list parts 0 and 2 in field 48");
+  player_a.send(requests({{seq_a++, client_command::assign_secondary,
+                           wire::Writer{}.u8(3).varuint(splitter_type).u8(8).bytes}}));
+  step_both();
+  require(player_a.entities.at(32770).follow == h2 &&
+              player_a.entities.at(32770).split_entities == std::vector<std::uint32_t>({h0, h1}),
+          "Second click on Eternal Splitter must select part 2 and list parts 0 and 1 in field 48");
+  player_a.send(requests({{seq_a++, client_command::assign_secondary,
+                           wire::Writer{}.u8(3).varuint(splitter_type).u8(8).bytes}}));
+  step_both();
+  require(player_a.entities.at(32770).follow == h0 &&
+              player_a.entities.at(32770).split_entities == std::vector<std::uint32_t>({h1, h2}),
+          "Third click on Eternal Splitter must wrap to part 0 and list parts 1 and 2 in field 48");
+
+  // Unequip Splitter -> merges cleanly back to 1 flower, resets skin to 0, and clears field 48.
+  player_a.send(requests({{seq_a++, client_command::unequip_to_inventory,
+                           wire::Writer{}.u8(3).varuint(splitter_type).u8(8).bytes}}));
+  step_both();
+  step_both();
+  require(world.split_parts(acc_a).empty() &&
+              player_a.entities.at(32770).split_entities.empty() &&
+              player_a.entities.at(32770).follow == h0 &&
+              player_a.entities.at(h0).flower_skin == 0,
+          "Unequipping Soul Splitter must merge back to 1 flower, reset field 7 skin to 0, and clear view field 48");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5441,8 +6085,12 @@ int main(int argc, char** argv) {
     crown_virtual_petals(temporary.path / "crown-virtual-petals.sqlite");
     camera_axis_sparse_projection(temporary.path / "camera-axis-sparse.sqlite");
     ankh_teleport_camera_sync(temporary.path / "ankh-teleport-camera.sqlite");
+    soul_splitter_exit();
+    soul_splitter_talent_preset(temporary.path / "soul-splitter-preset.sqlite");
+    soul_splitter_mechanics(temporary.path / "soul-splitter.sqlite");
     mob_gallery_and_progression(temporary.path / "gallery.sqlite");
     pharaoh_gallery_and_progression(temporary.path / "pharaoh-gallery.sqlite");
+    auto_switch_talents_and_hide_low_rarity_drops(temporary.path / "talent-presets-and-drops.sqlite");
     std::cout
         << "Real Garden sessions: Ready, input, Continue, replacement, pickup ACK and restart passed\n";
   } catch (const std::exception& error) {

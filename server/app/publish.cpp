@@ -42,7 +42,8 @@ struct WorldCapture {
       const auto& state = *observers[i];
       const auto* player = instance.players().find_life(state.life);
       const auto* body = player ? instance.bodies().find(player->body) : nullptr;
-      const auto center = body ? body->position : instance.spawn_point();
+      const auto player_position = body ? body->position : instance.spawn_point();
+      const auto center = world_interest_center(state, player_position);
       const auto extents = world_interest_extents(state);
       auto ids = instance.interest_ids(center, extents, state.account);
       for (const auto id : ids) add(id, true);
@@ -105,17 +106,79 @@ bool world_projection_credit(const LogicalSession& state) {
 
 void Session::prepare_world_input() {
   const auto* world = state_->world;
-  if (const auto* record = world->players().find_account(state_->account)) {
-    if (state_->life.valid() && state_->life != record->life) {
-      state_->entity_handle = next_player_handle(state_->entity_handle);
+  if (state_->is_split()) {
+    const auto& primary = state_->split_parts[0];
+    auto slots = core::talent_effects(primary.talents).slots;
+    if (const auto locked = world->locked_bandage_slot(state_->account)) {
+      slots = std::max(slots, *locked + 1);
+    }
+    const auto equipped_end = primary.equipment.begin() +
+                              std::min(slots, primary.equipment.size());
+    if (std::none_of(primary.equipment.begin(), equipped_end, [](const auto& item) {
+          return item.type == world::client_petal(world::Petal::splitter);
+        })) {
+      unsplit_session(true);
+      state_->profile_refresh_pending = true;
+    }
+  }
+  const auto* base_record = world->players().find_account(state_->account);
+  if (!state_->is_split() && state_->playing && base_record &&
+      base_record->phase != sim::PlayerPhase::departed && base_record->body.valid()) {
+    const auto slots = world->talent_stats(state_->account).slots;
+    const auto splitter_type = world::client_petal(world::Petal::splitter);
+    for (std::size_t s = 0; s < std::min<std::size_t>(slots, state_->equipment.size()); ++s) {
+      if (state_->equipment[s].type == splitter_type) {
+        begin_split(state_->equipment[s].rarity);
+        break;
+      }
+    }
+  }
+  if (state_->is_split()) {
+    if (base_record && base_record->phase != sim::PlayerPhase::departed && base_record->body.valid()) {
+      sync_split_world();
+      const auto previous_part0_life = state_->split_parts[0].life;
+      if (previous_part0_life.valid() && previous_part0_life != base_record->life) {
+        state_->base_player_handle = next_player_handle(state_->base_player_handle);
+      }
+      for (auto& part : state_->split_parts) {
+        if (const auto* rec = world->players().find_account(part.account)) {
+          part.life = rec->life;
+          part.body = rec->body;
+        }
+      }
+      const auto active_idx = std::min(state_->active_split_part, state_->split_parts.size() - 1);
+      state_->active_split_part = active_idx;
+      const auto& active = state_->split_parts[active_idx];
+      if (state_->life != active.life || state_->body != active.body) {
+        state_->life = active.life;
+        state_->body = active.body;
+        if (const auto found = state_->wire_handles.find(active.body);
+            found != state_->wire_handles.end()) {
+          state_->entity_handle = found->second;
+        } else if (active_idx == 0) {
+          state_->entity_handle = state_->base_player_handle;
+        } else if (active.body.valid()) {
+          state_->entity_handle = state_->allocate_handle();
+          state_->wire_handles[active.body] = state_->entity_handle;
+        }
+        state_->follow_pending = true;
+        state_->pending_input.reset();
+        clear_petal_slots(*state_, state_->pending_deletions);
+        state_->last_npc_interaction.clear();
+      }
+    }
+  } else if (base_record) {
+    if (state_->life.valid() && state_->life != base_record->life) {
+      state_->base_player_handle = next_player_handle(state_->base_player_handle);
+      state_->entity_handle = state_->base_player_handle;
       state_->follow_pending = true;
       state_->pending_input.reset();
       state_->last_confirmed_tick = 0;
       state_->receipt_floor = state_->transfer_pending
           ? std::numeric_limits<std::uint32_t>::max() : state_->world_tick + 1;
     }
-    state_->life = record->life;
-    state_->body = record->body;
+    state_->life = base_record->life;
+    state_->body = base_record->body;
   }
   // Destination presentation raises its receipt floor inside tick_world. Input
   // preparation now precedes that projection, so retain input until the
@@ -124,7 +187,7 @@ void Session::prepare_world_input() {
       state_->transfer_animation != LogicalSession::TransferAnimation::none) return;
   if (state_->pending_input && state_->life.valid() &&
       state_->last_confirmed_tick >= state_->receipt_floor) {
-    state_->world->enqueue_input(core::ConnectionId(state_->control_connection), state_->life,
+    state_->world->enqueue_input(state_->active_connection(connection_), state_->life,
                                   *state_->pending_input);
     state_->pending_input.reset();
   }
@@ -323,7 +386,7 @@ void Session::tick_world(Publication& publication, PhaseDurations& phases, Publi
       // Both Sewers recordings omit numeric flower damage, while retaining
       // native Evade and healing labels. Mob damage retains its original color.
       // Native damage labels and dummy statistics belong to the damage owner.
-      if (pending.kind == world::EntityKind::mob && hit.source.account == state_->account) {
+      if (pending.kind == world::EntityKind::mob && state_->owns_account(hit.source.account)) {
         const auto kind = hit.kind == world::DamageKind::poison      ? 1
                           : hit.kind == world::DamageKind::lightning ? 2
                                                                     : 0;
@@ -364,7 +427,8 @@ void Session::tick_world(Publication& publication, PhaseDurations& phases, Publi
 }
 
 void Session::append_profile_update(std::vector<Bytes>& frames, std::uint32_t tick) {
-  if (state_->profile_version == state_->sent_profile_version && !state_->ban_profile_pending) {
+  if (state_->profile_version == state_->sent_profile_version && !state_->ban_profile_pending &&
+      !state_->profile_refresh_pending) {
     return;
   }
   std::vector<wire::ReliableCommand> commands;

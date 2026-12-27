@@ -303,7 +303,7 @@ void WorldInstance::recharge_petals(core::LifeId life) {
 
 Petal WorldInstance::mimic_target(Petal preceding, Rarity rarity) const {
   if (preceding == Petal::none || preceding == Petal::mimic || preceding == Petal::corruption ||
-      !definition_for_rarity(preceding, rarity)) return Petal::none;
+      preceding == Petal::splitter || !definition_for_rarity(preceding, rarity)) return Petal::none;
   return preceding;
 }
 

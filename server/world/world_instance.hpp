@@ -44,6 +44,30 @@ core::Vec2 advance_orbit_spring(core::Vec2 position, core::Vec2 target, core::Ve
                                 double dt);
 [[nodiscard]] core::Vec2 player_view_extents(double vision_delta, double camera_zoom);
 
+// Deterministic synthetic identities for Soul Splitter secondary flowers (part 1..2).
+// Part 0 always uses the real owner AccountId and base ConnectionId.
+[[nodiscard]] inline core::AccountId split_part_account(core::AccountId owner, std::uint8_t part) {
+  if (!owner.valid() || part == 0) return owner;
+  constexpr std::uint64_t mix = 0x9e3779b97f4a7c15ULL;
+  std::uint64_t value = owner.value() ^ (static_cast<std::uint64_t>(part) * mix);
+  value ^= value >> 30;
+  value *= 0xbf58476d1ce4e5b9ULL;
+  value ^= value >> 27;
+  value *= 0x94d049bb133111ebULL;
+  value ^= value >> 31;
+  if (value == 0 || value == owner.value()) {
+    value = owner.value() ^ (static_cast<std::uint64_t>(part) << 56);
+  }
+  return core::AccountId(value == 0 ? static_cast<std::uint64_t>(part) : value);
+}
+
+[[nodiscard]] inline core::ConnectionId split_part_connection(core::ConnectionId base,
+                                                              std::uint8_t part) {
+  if (!base.valid() || part == 0) return base;
+  const std::uint64_t low = base.value() & ((std::uint64_t{1} << 62) - 1);
+  return core::ConnectionId((static_cast<std::uint64_t>(part & 3u) << 62) | low);
+}
+
 struct JoinQueueEntry {
   core::AccountId account;
   core::ConnectionId connection;
@@ -180,7 +204,7 @@ class WorldInstance {
   [[nodiscard]] std::uint64_t map_revision() const { return map_revision_; }
   [[nodiscard]] bool pyramid_changing() const { return pyramid_reset_at_ > 0; }
   [[nodiscard]] bool pyramid_has_map(core::AccountId account) const {
-    return pyramid_maps_.contains(account);
+    return pyramid_maps_.contains(owner_account(account));
   }
   [[nodiscard]] double pyramid_light_radius(core::EntityId entity) const;
   [[nodiscard]] bool pyramid_illuminated(core::Vec2 point, double radius = 0) const;
@@ -381,6 +405,41 @@ class WorldInstance {
                       core::LifeId target_life);
   void enqueue_expire(core::AccountId account);
   void expire_account(core::AccountId account);
+  [[nodiscard]] core::AccountId owner_account(core::AccountId account) const {
+    if (split_part_owner_.empty()) return account;
+    const auto found = split_part_owner_.find(account);
+    return found == split_part_owner_.end() ? account : found->second;
+  }
+  [[nodiscard]] bool is_split_owner(core::AccountId owner) const {
+    return !split_groups_.empty() && split_groups_.contains(owner);
+  }
+  [[nodiscard]] std::span<const core::AccountId> split_parts(core::AccountId owner) const {
+    if (split_groups_.empty()) return {};
+    const auto found = split_groups_.find(owner);
+    return found == split_groups_.end() ? std::span<const core::AccountId>{}
+                                        : std::span<const core::AccountId>{found->second.parts};
+  }
+  [[nodiscard]] std::uint8_t flower_skin(core::AccountId account) const {
+    if (!account.valid() || split_groups_.empty()) return 0;
+    const auto owner = owner_account(account);
+    const auto found = split_groups_.find(owner);
+    if (found == split_groups_.end() || found->second.parts.size() < 2) return 0;
+    const auto& parts = found->second.parts;
+    for (std::size_t idx = 0; idx < parts.size(); ++idx) {
+      if (parts[idx] == account) {
+        // Native client.wasm f616 clip variants: 9..10 for 2-part (Super),
+        // 11..13 for 3-part (Eternal/Unique).
+        return static_cast<std::uint8_t>((parts.size() == 2 ? 9u : 11u) + idx);
+      }
+    }
+    return 0;
+  }
+  bool sync_split_group(core::AccountId owner, core::ConnectionId base_connection,
+                        std::size_t part_count, std::size_t active_index,
+                        std::span<const Loadout> part_loadouts,
+                        std::span<const TalentSet> part_talents);
+  void set_split_active(core::AccountId owner, std::size_t active_index);
+  void clear_split_group(core::AccountId owner, bool preserve_active_position = true);
   void enqueue_fixture(fixtures::Kind kind);
   void enqueue_fixture(std::string_view name);
   void step(double dt, const TickTasks& tasks = {});
@@ -687,6 +746,7 @@ class WorldInstance {
   void provoke_mobs(core::EntityId source, core::AccountId owner, core::LifeId life, core::Vec2 pos,
                     double radius, bool force);
   void update_knockback(double dt, const TickTasks& tasks);
+  void update_split_groups(double dt);
   void resolve_contacts(double dt, const TickTasks& tasks);
   struct HealthPass;
   void apply_health_changes();
@@ -853,6 +913,12 @@ class WorldInstance {
   std::vector<MarkRequest> mark_requests_;
   std::map<core::AccountId, double> unrevivable_until_;
   std::map<core::AccountId, double> unrevivable_duration_;
+  struct SplitGroup {
+    std::vector<core::AccountId> parts;
+    std::size_t active_index{};
+  };
+  std::map<core::AccountId, SplitGroup> split_groups_;
+  std::map<core::AccountId, core::AccountId> split_part_owner_;
   void prevent_revival(core::AccountId account, double duration);
   std::deque<JoinQueueEntry> join_queue_;
   std::deque<LeaveQueueEntry> leave_queue_;

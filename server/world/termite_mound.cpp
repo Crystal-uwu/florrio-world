@@ -141,6 +141,9 @@ bool WorldInstance::evacuate_termite_mound(
     }
     auto* target = destination.profile(spawned);
     target->health = std::min(original->health, target->max_health);
+    target->digger_owner = original->digger_owner;
+    target->digger_owner_life = remap_life(original->digger_owner_life);
+    target->corrupted_digger = original->corrupted_digger;
     target->status = original->status;
     auto& status = target->status;
     status.poison_until = remap_time(status.poison_until);
@@ -210,9 +213,20 @@ bool WorldInstance::evacuate_termite_mound(
 }
 
 void WorldInstance::credit_diggers(const std::map<core::AccountId, double>& contributions) {
-  for (const auto& [id, value] : profiles_) {
+  core::AccountId top_owner;
+  double best_score = -1;
+  for (const auto& [account, contribution] : contributions) {
+    if (account.valid() && contribution > best_score) {
+      best_score = contribution;
+      top_owner = account;
+    }
+  }
+  for (auto& [id, value] : profiles_) {
     if (value.kind != EntityKind::mob || value.mob != Mob::digger || value.health <= 0) {
       continue;
+    }
+    if (!value.digger_owner.valid() && top_owner.valid()) {
+      value.digger_owner = top_owner;
     }
     for (const auto& [account, contribution] : contributions) {
       if (contribution > 0) {

@@ -75,7 +75,7 @@ std::optional<double> WorldInstance::HealthPass::hit_multiplier(Hit hit) {
   double damage_multiplier = 1;
   if (victim.kind == EntityKind::mob) {
     const auto* attacker = world.profile(change.attacker);
-    if (victim.mob == Mob::digger && change.amount < 0 &&
+    if (victim.mob == Mob::digger && !victim.corrupted_digger && change.amount < 0 &&
         (change.owner.valid() || (attacker && is_friendly_body(*attacker)))) {
       world.record(event::DamageBlocked{event::DamageBlocked::Reason::friendly_digger, 0,
                      {change.attacker, change.owner, change.attacker_life}},

@@ -250,6 +250,9 @@ bool WorldInstance::detach_transfer_impl(core::AccountId account, core::LifeId e
   if (!result.ok) {
     return false;
   }
+  if (split_groups_.contains(account)) {
+    clear_split_group(account, false);
+  }
   remove_owned_entities(expected_life);
   remove_orphans();
   unrevivable_until_.erase(account);

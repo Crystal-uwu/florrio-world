@@ -3,13 +3,16 @@
 #include "sim/player_input.hpp"
 #include "world/garden_map.hpp"
 #include "world/world_instance.hpp"
+#include "world/world_snapshot.hpp"
 #include "test_world.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <set>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -811,6 +814,64 @@ void rotation_control_lifecycle() {
   check(player->orbit_speed_control == 1,
         "a delayed input for the old life cannot change the respawned rotation setting");
 }
+
+void split_sync_preserves_interest_visibility() {
+  auto map = w::GardenMap::load_from_text(R"({
+    "schema":"world.compiled-map/1","mapId":"fixture","source":{"sha256":"test"},
+    "grid":{"width":8,"height":8,"tileWidth":512},
+    "bounds":{"minX":0,"minY":0,"maxX":4096,"maxY":4096},
+    "playableRegion":{"minX":0,"minY":0,"maxX":4096,"maxY":4096},"spawn":[1024,1024],
+    "collision":[],"spawnAreas":[],"checkpoints":[],"warps":[],"respawnAreas":[]
+  })");
+  w::WorldInstance world(core::WorldInstanceId(1), std::move(map), 1, content_catalog());
+  const core::AccountId owner(1);
+  const core::ConnectionId connection(1);
+  const std::array<w::Loadout, 3> loadouts{};
+  const std::array<core::TalentSet, 3> talents{};
+  const auto sync = [&](std::size_t count) {
+    return world.sync_split_group(owner, connection, count, 0,
+                                  std::span(loadouts).first(count),
+                                  std::span(talents).first(count));
+  };
+  const auto interest = [&] {
+    return world.interest_ids(world.spawn_point(), core::Vec2{256, 256}, owner);
+  };
+  const auto contains = [](const auto& ids, core::EntityId body) {
+    return std::ranges::find(ids, body) != ids.end();
+  };
+  world.enqueue_join(owner, connection);
+  world.step(.05);
+  world.prepare_visibility();
+  check(sync(2), "a split group can be created after the visibility index is built");
+  world.prepare_visibility();
+  const auto first = world.players().find_account(w::split_part_account(owner, 1))->body;
+  const auto initial = interest();
+  check(contains(initial, first), "the rebuilt interest view includes a new split flower");
+  const w::WorldSnapshot initial_snapshot(world, world.event_cursor());
+  for (unsigned repeat = 0; repeat < 3; ++repeat) {
+    check(sync(2), "an existing split group accepts repeated synchronization");
+    world.prepare_visibility();
+    check(interest() == initial &&
+              initial_snapshot.interest_ids(world.spawn_point(), {256, 256}) == initial,
+          "repeated split synchronization preserves live and frozen interest views");
+  }
+  check(sync(3), "a split group can grow with a current visibility index");
+  world.prepare_visibility();
+  const auto third = world.players().find_account(w::split_part_account(owner, 2))->body;
+  check(contains(interest(), first) && contains(interest(), third),
+        "interest views include both siblings immediately after split growth");
+  const w::WorldSnapshot expanded_snapshot(world, world.event_cursor());
+  check(sync(2), "a split group can shrink with a current visibility index");
+  world.prepare_visibility();
+  check(contains(interest(), first) && !contains(interest(), third) &&
+            expanded_snapshot.find_body(third) && !initial_snapshot.find_body(third),
+        "split shrink removes the live body without changing earlier snapshots");
+  check(sync(3), "a split group can recreate a retired sibling");
+  world.prepare_visibility();
+  const auto replacement = world.players().find_account(w::split_part_account(owner, 2))->body;
+  check(replacement != third && contains(interest(), replacement) && !contains(interest(), third),
+        "split regrowth indexes the replacement generation without retaining the retired one");
+}
 }  // namespace
 
 int main() {
@@ -831,6 +892,7 @@ int main() {
     attack_defend_and_stop();
     held_input_moves_until_release();
     rotation_control_lifecycle();
+    split_sync_preserves_interest_visibility();
   } catch (const std::exception& error) {
     std::cerr << "world test threw: " << error.what() << '\n';
     return 1;

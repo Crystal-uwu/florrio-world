@@ -320,7 +320,7 @@ void WorldInstance::HealthPass::commit_damage(Hit hit, double amount, bool digge
   if (victim.kind == EntityKind::mob) {
     if (victim.rarity >= Rarity::super && applied < 0 && change.owner.valid() &&
         !victim.owner.valid() && !victim.segment && victim.map_object == MapObjectKind::none) {
-      world.super_damage_[change.target][change.owner] += -applied;
+      world.super_damage_[change.target][world.owner_account(change.owner)] += -applied;
     }
     credit_damage(hit, applied, digger_attack);
   } else if (victim.kind == EntityKind::player &&
@@ -350,12 +350,13 @@ void WorldInstance::HealthPass::credit_damage(Hit hit, double applied, bool digg
       return;
     }
     if (hit.victim.kind == EntityKind::mob) {
-      world.contributions_[change.target][change.owner] += -applied;
+      const auto credit_owner = world.owner_account(change.owner);
+      world.contributions_[change.target][credit_owner] += -applied;
       if (auto* ant = world.mob_brains_.find(change.target);
           ant && ant->summoner_kind == Mob::fire_ant_burrow && world.profile(ant->summoner)) {
         // The burrow has no damageable body. Hits on its own swarm carry the
         // contribution and killer attribution through to its eventual reward.
-        world.contributions_[ant->summoner][change.owner] += -applied;
+        world.contributions_[ant->summoner][credit_owner] += -applied;
         world.last_damage_[ant->summoner] = change;
       }
     }

@@ -2151,6 +2151,141 @@ void ghost_requires_matching_goggles_for_combat_and_collision() {
   test_goggles(w::Rarity::ultra, true);
 }
 
+void corrupted_moon_pvp_and_plank_bonus() {
+  // 1. Under Corruption PvP (Unique Corruption aura), enemy Moon is in the body
+  //    grid and breakable by orbiting petals (including Plank 20x), missiles,
+  //    and lightning, even when the Moon owner stands outside flower aura range.
+  w::Loadout attacker_loadout{};
+  attacker_loadout[0] = {w::Petal::corruption, w::Rarity::unique};
+  auto instance = world(attacker_loadout);
+  const auto attacker_flower = player(*instance).body;
+  instance->profile(attacker_flower)->status.invulnerable_until = 0;
+
+  instance->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+  instance->step(.01);
+  const auto* defender = instance->players().find_account(core::AccountId(2));
+  check(defender != nullptr, "defender joined");
+  const auto defender_flower = defender->body;
+  instance->profile(defender_flower)->status.invulnerable_until = 0;
+
+  // Park defender's flower far away (>1200) while placing Moon within Unique
+  // Corruption aura range and overlapping attacker's Plank.
+  const auto attacker_pos = instance->bodies().find(attacker_flower)->position;
+  instance->bodies().find(defender_flower)->position = attacker_pos + core::Vec2{1600, 0};
+  const auto moon_pos = attacker_pos + core::Vec2{120, 0};
+  const auto plank_id = instance->spawn_petal_from_catalog(
+      player(*instance).life, w::Petal::plank, w::Rarity::ultra, moon_pos, 120, 0);
+  const auto moon_id = instance->spawn_petal_from_catalog(
+      defender->life, w::Petal::moon, w::Rarity::ultra, moon_pos, 120, 0);
+  check(moon_id.valid() && plank_id.valid(), "both Moon and Plank spawned");
+
+  const double moon_hp_before = instance->profile(moon_id)->health;
+  const double plank_base_dmg = instance->profile(plank_id)->damage;
+  // Step once to apply Unique Corruption aura via Moon's proximity and resolve contact.
+  instance->step(.02);
+  if (auto* moon_body = instance->bodies().find(moon_id)) {
+    if (const auto* plank_body = instance->bodies().find(plank_id)) {
+      moon_body->position = plank_body->position;
+      instance->profile(moon_id)->previous_position = plank_body->position;
+      instance->step(.02);
+    }
+  }
+  const auto* moon_after = instance->profile(moon_id);
+  const double moon_hp_after = moon_after ? moon_after->health : 0.0;
+  check(moon_hp_before - moon_hp_after >= plank_base_dmg * 19.0,
+        "Plank deals 20x damage to enemy Moon under Unique Corruption PvP even when defender flower is far away");
+
+  // 2. Lightning petal can also trigger on and damage enemy Moon under Corruption PvP.
+  {
+    w::Loadout l_attacker{};
+    l_attacker[0] = {w::Petal::corruption, w::Rarity::unique};
+    auto l_world = world(l_attacker);
+    const auto l_att_flower = player(*l_world).body;
+    l_world->profile(l_att_flower)->status.invulnerable_until = 0;
+    const auto l_att_pos = l_world->bodies().find(l_att_flower)->position;
+    l_world->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    l_world->step(.01);
+    const auto* def = l_world->players().find_account(core::AccountId(2));
+    l_world->profile(def->body)->status.invulnerable_until = 0;
+    l_world->bodies().find(def->body)->position = l_att_pos + core::Vec2{1600, 0};
+    const auto l_pos = l_att_pos + core::Vec2{120, 0};
+    const auto l_light = l_world->spawn_petal_from_catalog(
+        player(*l_world).life, w::Petal::lightning, w::Rarity::ultra, l_pos, 120, 0);
+    const auto l_moon = l_world->spawn_petal_from_catalog(
+        def->life, w::Petal::moon, w::Rarity::ultra, l_pos, 120, 0);
+    check(l_moon.valid() && l_light.valid(), "Lightning and Moon spawned");
+    const double before = l_world->profile(l_moon)->health;
+    l_world->step(.02);
+    if (l_world->profile(l_light) && l_world->profile(l_moon)) {
+      l_world->bodies().find(l_moon)->position = l_world->bodies().find(l_light)->position;
+      l_world->profile(l_moon)->previous_position = l_world->bodies().find(l_light)->position;
+      l_world->step(.02);
+    }
+    const auto* after = l_world->profile(l_moon);
+    check(!after || after->health < before,
+          "Lightning petal hits and damages enemy Moon under Corruption PvP");
+  }
+}
+
+void corrupted_digger_becomes_red_hostile_and_damageable() {
+  // 1. Uncorrupted Digger stays friendly (mob_state & 4 == 0) and blocks player damage.
+  {
+    w::Loadout normal_loadout{};
+    normal_loadout[0] = {w::Petal::basic, w::Rarity::ultra};
+    auto instance = world(normal_loadout);
+    const auto flower = player(*instance).body;
+    instance->profile(flower)->status.invulnerable_until = 0;
+    const auto pos = instance->bodies().find(flower)->position;
+    const auto digger = instance->spawn_mob_from_catalog(
+        w::Mob::digger, w::Rarity::epic, pos + core::Vec2{200, 0});
+    instance->profile(digger)->digger_owner = core::AccountId(1);
+    instance->profile(digger)->digger_owner_life = player(*instance).life;
+    steps(*instance, 2);
+    check(!instance->profile(digger)->corrupted_digger &&
+              (instance->view(digger)->mob_state & 4) == 0,
+          "Digger stays uncorrupted when owner does not equip Corruption");
+    const double before = instance->profile(digger)->health;
+    projectile_hit(*instance, digger, 5000);
+    instance->step(.001);
+    check(instance->profile(digger)->health > before - 500,
+          "Uncorrupted Digger blocks player projectile damage");
+  }
+
+  // 2. When the Digger's owner equips Corruption of ANY rarity (e.g. Common),
+  //    the Digger turns into a red Corrupted Digger (mob_state & 4 != 0),
+  //    becomes attackable by players, and targets flowers/mobs.
+  for (const auto corr_rarity : {w::Rarity::common, w::Rarity::ultra, w::Rarity::eternal}) {
+    w::Loadout corr_loadout{};
+    corr_loadout[0] = {w::Petal::corruption, corr_rarity};
+    auto instance = world(corr_loadout);
+    const auto flower = player(*instance).body;
+    instance->profile(flower)->status.invulnerable_until = 0;
+    const auto pos = instance->bodies().find(flower)->position;
+    const auto digger = instance->spawn_mob_from_catalog(
+        w::Mob::digger, w::Rarity::epic, pos + core::Vec2{220, 0});
+    instance->profile(digger)->digger_owner = core::AccountId(1);
+    instance->profile(digger)->digger_owner_life = player(*instance).life;
+    steps(*instance, 3);
+    check(instance->profile(digger)->corrupted_digger,
+          "Digger corrupts when its owner equips Corruption of any rarity");
+    check((instance->view(digger)->mob_state & 4) != 0,
+          "Corrupted Digger sets native wire mob_state bit 2 (4) for red appearance");
+    check(w::is_hostile_mob_body(*instance->profile(digger)),
+          "Corrupted Digger is hostile and targetable by players");
+    const double before = instance->profile(digger)->health;
+    projectile_hit(*instance, digger, 5000);
+    instance->step(.001);
+    check(!instance->profile(digger) || instance->profile(digger)->health <= before - 4000,
+          "Corrupted Digger takes full damage from players");
+    // Also verify it actively pursues the player flower.
+    const double start_dist = (instance->bodies().find(digger)->position - pos).length();
+    steps(*instance, 12);
+    const double end_dist = (instance->bodies().find(digger)->position - pos).length();
+    check(end_dist < start_dist - 10.0,
+          "Corrupted Digger actively chases flowers");
+  }
+}
+
 int main() {
   florr::world::WorldInstance::enable_event_diagnostics();
   try {
@@ -2193,6 +2328,8 @@ int main() {
     egg_break_near_wall_and_random_mob_facing();
     moth_attracted_by_bulb_approaches_even_when_damaged();
     ghost_requires_matching_goggles_for_combat_and_collision();
+    corrupted_moon_pvp_and_plank_bonus();
+    corrupted_digger_becomes_red_hostile_and_damageable();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

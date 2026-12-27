@@ -110,7 +110,11 @@ void WorldInstance::prepare_petals(PetalPass& pass, double dt, const TickTasks& 
   if (!petal_slots_.empty()) {
     snapshot_grid_.clear();
     for (const auto& [id, candidate] : profiles_) {
-      if ((candidate.kind != EntityKind::player && candidate.kind != EntityKind::mob) ||
+      const bool solid_petal =
+          candidate.kind == EntityKind::petal &&
+          (candidate.petal == Petal::moon || candidate.petal == Petal::wax);
+      if ((candidate.kind != EntityKind::player && candidate.kind != EntityKind::mob &&
+           !solid_petal) ||
           candidate.health <= 0 ||
           !pass.interactions.can_target(AttackSource::any_player(), candidate,
                                         InteractionRules::Attack::direct)) {

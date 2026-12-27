@@ -256,17 +256,48 @@ void WorldInstance::collect_drops(const TickTasks& tasks) {
     }
     if (!value->map_pickup && !pickup_handler_ && !pickup_batch_) return;
     const Collector* owner{};
+    std::array<const Collector*, 3> split_owners{};
+    std::size_t split_owner_count{};
     if (drop.owner.valid() && !drop.death_pickup_life.valid()) {
-      const auto found = std::ranges::lower_bound(collectors, drop.owner, {},
-          [](const Collector& entry) { return entry.player->account; });
-      if (found == collectors.end() || found->player->account != drop.owner) return;
-      owner = &*found;
-      // A private drop may arrive after death or while a write is pending.
-      if (!owner->alive && (owner->position - drop.position).squared_length() <=
-                              limits::death_pickup_radius * limits::death_pickup_radius) {
-        drop.death_pickup_life = owner->player->life;
-        drop.death_pickup_body = owner->player->body;
-        if (!drop.pickup_attempted) value->next_action_time = elapsed_;
+      const auto find_collector = [&](core::AccountId account) -> const Collector* {
+        const auto found = std::ranges::lower_bound(collectors, account, {},
+            [](const Collector& entry) { return entry.player->account; });
+        return found != collectors.end() && found->player->account == account ? &*found : nullptr;
+      };
+      if (const auto parts = split_parts(drop.owner); !parts.empty()) {
+        for (const auto part_account : parts) {
+          if (const auto* entry = find_collector(part_account);
+              entry && split_owner_count < split_owners.size()) {
+            split_owners[split_owner_count++] = entry;
+          }
+        }
+        if (split_owner_count == 0) return;
+        owner = split_owners[0];
+        const bool any_alive = std::any_of(
+            split_owners.begin(), split_owners.begin() + static_cast<std::ptrdiff_t>(split_owner_count),
+            [](const Collector* entry) { return entry->alive; });
+        if (!any_alive) {
+          for (std::size_t s = 0; s < split_owner_count; ++s) {
+            const auto* entry = split_owners[s];
+            if ((entry->position - drop.position).squared_length() <=
+                limits::death_pickup_radius * limits::death_pickup_radius) {
+              drop.death_pickup_life = entry->player->life;
+              drop.death_pickup_body = entry->player->body;
+              if (!drop.pickup_attempted) value->next_action_time = elapsed_;
+              break;
+            }
+          }
+        }
+      } else {
+        owner = find_collector(drop.owner);
+        if (!owner) return;
+        // A private drop may arrive after death or while a write is pending.
+        if (!owner->alive && (owner->position - drop.position).squared_length() <=
+                                limits::death_pickup_radius * limits::death_pickup_radius) {
+          drop.death_pickup_life = owner->player->life;
+          drop.death_pickup_body = owner->player->body;
+          if (!drop.pickup_attempted) value->next_action_time = elapsed_;
+        }
       }
     }
     if (value->pickup_reserved || value->next_action_time > elapsed_) return;
@@ -292,7 +323,14 @@ void WorldInstance::collect_drops(const TickTasks& tasks) {
              delta.length() <= collector.radius;
     };
     const sim::PlayerRecord* winner{};
-    if (owner) {
+    if (split_owner_count > 0) {
+      for (std::size_t s = 0; s < split_owner_count; ++s) {
+        if (in_range(*split_owners[s])) {
+          winner = split_owners[s]->player;
+          break;
+        }
+      }
+    } else if (owner) {
       if (in_range(*owner)) winner = owner->player;
     } else if (index_public) {
       // Grid traversal is unordered; the first account in registry order wins.
@@ -312,12 +350,13 @@ void WorldInstance::collect_drops(const TickTasks& tasks) {
     for (const auto& [index, value, player] : block) {
       auto& drop = drops_[index];
       if (value && value->map_pickup) {
-        pyramid_maps_.insert(player->account);
-        record(event::Pickup{{player->body, player->account, player->life}, event::Pickup::PyramidMap{}},
+        const auto credit = owner_account(player->account);
+        pyramid_maps_.insert(credit);
+        record(event::Pickup{{player->body, credit, player->life}, event::Pickup::PyramidMap{}},
                drop.entity, player->life, drop.position);
       } else if (value) {
         drop.pickup_attempted = true;
-        pending_pickups_.push_back({drop, player ? player->account : drop.owner,
+        pending_pickups_.push_back({drop, player ? owner_account(player->account) : drop.owner,
                                     player ? player->life : drop.death_pickup_life,
                                     player ? player->body : drop.death_pickup_body});
         value->pickup_reserved = true;

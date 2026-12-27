@@ -423,12 +423,28 @@ std::optional<PetalBreakCause> WorldInstance::approach_corpse(SupportAction& act
   if (slot.revive_seconds + 1e-9 < action.activation_seconds()) return {};
   if (mark) {
     if (catalog_->rift_mode() || map_->map_id() == "rift") return {};
+    const auto target_owner = owner_account(fallen->account);
+    const auto source_owner = owner_account(player->account);
+    const double lock_seconds = rarity_attribute(
+        action.rules, "lock_in_hel", action.value.rarity >= Rarity::eternal ? 3600 : 300);
     marked_lives_.insert(fallen->life);
-    mark_requests_.push_back({fallen->account, fallen->controller, fallen->life,
-                              player->account, action.value.rarity,
-                              rarity_attribute(action.rules, "lock_in_hel",
-                                               action.value.rarity >= Rarity::eternal ? 3600 : 300)});
-    queue_chat(PlayerMarkedAnnouncement{fallen->account, player->account});
+    if (target_owner != fallen->account) {
+      if (const auto* base = players_.find_account(target_owner); base && base->controller.valid()) {
+        if (base->phase == sim::PlayerPhase::alive) {
+          apply_death(base->life);
+        }
+        if (const auto* dead_base = players_.find_account(target_owner);
+            dead_base && dead_base->phase == sim::PlayerPhase::dead) {
+          marked_lives_.insert(dead_base->life);
+          mark_requests_.push_back({target_owner, dead_base->controller, dead_base->life,
+                                    source_owner, action.value.rarity, lock_seconds});
+        }
+      }
+    } else {
+      mark_requests_.push_back({target_owner, fallen->controller, fallen->life,
+                                source_owner, action.value.rarity, lock_seconds});
+    }
+    queue_chat(PlayerMarkedAnnouncement{target_owner, source_owner});
     return PetalBreakCause::dark_mark;
   }
   const double my_cooldown = rarity_attribute(action.rules, "unrevivable_duration", 600);

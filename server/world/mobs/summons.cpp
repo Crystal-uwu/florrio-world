@@ -1,6 +1,7 @@
 #include "world/world_instance.hpp"
 
 #include "world/combat_math.hpp"
+#include "world/interactions.hpp"
 #include "world/rarity_radius.hpp"
 #include "world/combat/damage.hpp"
 
@@ -206,7 +207,18 @@ void WorldInstance::mob_summon(core::EntityId entity, EntityProfile& mob, MobBra
         // The current English wiki gives 5%; a single recording cannot infer it.
         if (rng_.unit(core::RngStream::ecology) <
             brain.behavior->mechanic("diggerSpawnChance", 0.05)) {
-          spawn_child(Mob::digger, mob.rarity, 0, 1);
+          if (const auto digger_id = spawn_child(Mob::digger, mob.rarity, 0, 1); digger_id.valid()) {
+            if (auto* digger = profile(digger_id); digger && candidate->owner.valid()) {
+              digger->digger_owner = candidate->owner;
+              digger->digger_owner_life = candidate->owner_life;
+              const InteractionRules interactions(*this);
+              if (const auto* owner_player = players_.find_account(candidate->owner);
+                  owner_player && owner_player->phase == sim::PlayerPhase::alive &&
+                  interactions.corrupted(owner_player->life)) {
+                digger->corrupted_digger = true;
+              }
+            }
+          }
         }
         break;
       }
@@ -357,9 +369,38 @@ void WorldInstance::mob_summon(core::EntityId entity, EntityProfile& mob, MobBra
     if (fraction <= 0 && !brain.summons_released.contains(Mob::digger)) {
       auto& diggers = brain.summons_released[Mob::digger];
       if (rng_.unit(core::RngStream::ecology) <
-              brain.behavior->mechanic("diggerSpawnChancePercent", 10) / 100 &&
-          spawn_child(Mob::digger, mob.rarity, 0, 1).valid()) {
-        ++diggers;
+          brain.behavior->mechanic("diggerSpawnChancePercent", 10) / 100) {
+        if (const auto digger_id = spawn_child(Mob::digger, mob.rarity, 0, 1); digger_id.valid()) {
+          ++diggers;
+          if (auto* digger = profile(digger_id)) {
+            core::AccountId spawner;
+            core::LifeId spawner_life;
+            if (const auto damage = last_damage_.find(entity);
+                damage != last_damage_.end() && damage->second.owner.valid()) {
+              spawner = damage->second.owner;
+              spawner_life = damage->second.attacker_life;
+            } else if (const auto contrib = contributions_.find(entity);
+                       contrib != contributions_.end()) {
+              double best = -1;
+              for (const auto& [account, score] : contrib->second) {
+                if (account.valid() && score > best) {
+                  best = score;
+                  spawner = account;
+                }
+              }
+            }
+            if (spawner.valid()) {
+              digger->digger_owner = spawner;
+              digger->digger_owner_life = spawner_life;
+              const InteractionRules interactions(*this);
+              if (const auto* owner_player = players_.find_account(spawner);
+                  owner_player && owner_player->phase == sim::PlayerPhase::alive &&
+                  interactions.corrupted(owner_player->life)) {
+                digger->corrupted_digger = true;
+              }
+            }
+          }
+        }
       }
     }
     // Only workers from this hole answer damage to it; unrelated wild workers

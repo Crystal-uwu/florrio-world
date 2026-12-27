@@ -138,8 +138,8 @@ void identities_and_restart(const std::filesystem::path& path) {
             "A restart restores the full inventory without old pickup animations or claims");
   }
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 47 &&
-              inspect.scalar("SELECT count(*) FROM schema_migrations") == 47 &&
+  require(inspect.scalar("PRAGMA user_version") == 49 &&
+              inspect.scalar("SELECT count(*) FROM schema_migrations") == 49 &&
               inspect.scalar(operation_tables) == 0,
           "Pickup claims and notices must stay out of the save");
 }
@@ -184,8 +184,8 @@ void retire_operation_tables(const std::filesystem::path& path) {
       "DROP TABLE hel_confinement; DELETE FROM schema_migrations WHERE version>=31; PRAGMA user_version=30;");
   for (int attempt = 0; attempt < 2; ++attempt) {
     Guests migrated(path);
-    require(control.scalar("PRAGMA user_version") == 47 &&
-                control.scalar("SELECT count(*) FROM schema_migrations") == 47 &&
+    require(control.scalar("PRAGMA user_version") == 49 &&
+                control.scalar("SELECT count(*) FROM schema_migrations") == 49 &&
                 control.scalar(operation_tables) == 0 &&
                 control.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0,
             "Migration retires all five tables, their indexes and triggers exactly once");
@@ -1132,7 +1132,7 @@ void native_preferences_migration(const std::filesystem::path& path) {
               migrated.settings(token).hide_other_petals,
           "Schema 22 upgrades preserve old preferences and enable raw native settings");
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 47 &&
+  require(inspect.scalar("PRAGMA user_version") == 49 &&
               inspect.scalar("SELECT count(*) FROM schema_migrations WHERE version=23") == 1,
           "Native settings migration commits its version and checksum once");
 }
@@ -1165,7 +1165,7 @@ void visited_maps_migration(const std::filesystem::path& path) {
         "DROP TABLE account_passwords; DROP TABLE account_bonus;"
         "DROP TABLE guild_invites; DROP TABLE blocked_accounts; DROP TABLE social_settings;"
         "PRAGMA defer_foreign_keys=ON; BEGIN;"
-        "DROP TABLE guild_members; DROP TABLE guilds; COMMIT;"
+        "DROP TABLE IF EXISTS guild_officers; DROP TABLE guild_members; DROP TABLE guilds; COMMIT;"
         "DROP TABLE hel_confinement; DELETE FROM schema_migrations WHERE version>=12;"
         "DROP TABLE passkeys; DELETE FROM schema_migrations WHERE version=11;"
         "DROP TABLE saved_loadout_equipment; DROP TABLE saved_loadouts;"
@@ -1178,7 +1178,7 @@ void visited_maps_migration(const std::filesystem::path& path) {
               migrated.settings(token).loadouts.empty(),
           "Schema 9 migration restores Garden and the current/checkpoint maps without inventing presets");
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 47 &&
+  require(inspect.scalar("PRAGMA user_version") == 49 &&
               inspect.scalar("SELECT count(*) FROM schema_migrations WHERE version=10") == 1,
           "Map and saved-loadout migration commits its schema version and checksum once");
 }
@@ -1333,6 +1333,82 @@ void equipment_slots_migration(const std::filesystem::path& path) {
           "Migration must infer existing layout widths without changing saved equipment");
 }
 
+void talent_presets_and_ui_preferences(const std::filesystem::path& path) {
+  using florr::store::Guests;
+  using florr::store::PlayerUiPreferences;
+  std::string token;
+  {
+    Guests guests(path);
+    token = guests.identify("").token;
+    // Give enough XP for ~60 TP (level 60+ -> 1e7 XP).
+    guests.record_mob_defeat(token, "xp-seed", 1, 0, 50000000);
+    // Default UI preferences are false / -1.
+    require(guests.ui_preferences(token) == PlayerUiPreferences{} &&
+                guests.talent_presets(token).empty(),
+            "New accounts must default to disabled toggles and empty talent presets");
+    require(guests.save_ui_preferences(token, {true, true, -1}) &&
+                guests.ui_preferences(token) == PlayerUiPreferences{true, true, -1},
+            "UI preferences must save and read back cleanly");
+    // Build preset 0: Health 1 + 2 (ids 12, 13) + Inventory 6 (id 7).
+    require(guests.change_talents(token, "buy-7", 7, true).committed &&
+                guests.change_talents(token, "buy-12", 12, true).committed &&
+                guests.change_talents(token, "buy-13", 13, true).committed,
+            "Cannot buy initial talents");
+    require(guests.save_talent_preset(token, 0), "Save current talents into preset 0");
+    // Build preset 1: Reload 1 + 2 (ids 32, 33), reset first.
+    require(guests.change_talents(token, "reset-1", std::nullopt, true).committed &&
+                guests.change_talents(token, "buy-32", 32, true).committed &&
+                guests.change_talents(token, "buy-33", 33, true).committed,
+            "Cannot buy second talent build");
+    require(guests.save_talent_preset(token, 1), "Save current talents into preset 1");
+    // Preset 2: intentionally saved empty build.
+    require(guests.save_talent_preset(token, 2, florr::core::TalentSet{}, false),
+            "Save empty talent preset into slot 2");
+    // Invalid dependencies must be rejected.
+    require(!guests.save_talent_preset(token, 3, florr::core::TalentSet{13}, false),
+            "Saving a preset with missing prerequisite must fail");
+    // Apply preset 0 -> unlocks 6 equipment slots and bumps profile version.
+    const auto v0 = guests.profile_version(token);
+    const auto applied0 = guests.apply_talent_preset(token, 0);
+    require(applied0.committed && applied0.version == v0 + 1 &&
+                guests.talents(token) == florr::core::TalentSet{7, 12, 13} &&
+                guests.equipment_slots(token) == 6 &&
+                guests.ui_preferences(token).active_talent_preset == 0,
+            "Applying preset 0 must restore talents, expand slots to 6, and advance profile version");
+    // Apply preset 1 with minimum_slots=6 (Bandage lock) keeps 6 slots while changing talents.
+    const auto applied1 = guests.apply_talent_preset(token, 1, 6);
+    require(applied1.committed && guests.talents(token) == florr::core::TalentSet{32, 33} &&
+                guests.equipment_slots(token) == 6 &&
+                guests.ui_preferences(token).active_talent_preset == 1,
+            "Applying preset 1 must respect Bandage minimum_slots lock");
+    // Apply preset 2 (empty) with no Bandage lock shrinks back to 5 slots.
+    const auto applied2 = guests.apply_talent_preset(token, 2, 0);
+    require(applied2.committed && guests.talents(token).empty() &&
+                guests.equipment_slots(token) == 5 &&
+                guests.ui_preferences(token).active_talent_preset == 2,
+            "Applying saved empty preset 2 must clear talents and restore 5 slots");
+    // Missing preset 4 returns preset-not-found.
+    require(guests.apply_talent_preset(token, 4).error == "preset-not-found",
+            "Applying unsaved preset must return preset-not-found");
+    // Delete preset 2 clears active slot.
+    require(guests.delete_talent_preset(token, 2) &&
+                guests.ui_preferences(token).active_talent_preset == -1 &&
+                guests.talent_presets(token).size() == 2,
+            "Deleting active preset must remove row and reset active slot");
+  }
+  {
+    Guests reopened(path);
+    require(reopened.ui_preferences(token) == PlayerUiPreferences{true, true, -1} &&
+                reopened.talent_presets(token).size() == 2 &&
+                reopened.apply_talent_preset(token, 0).committed &&
+                reopened.talents(token) == florr::core::TalentSet{7, 12, 13},
+            "Talent presets and UI preferences must persist across database reopen");
+  }
+  Database inspect(path);
+  require(inspect.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0,
+          "Talent presets and UI preferences must maintain foreign key integrity");
+}
+
 int main() {
   try {
     TemporaryDirectory temporary;
@@ -1358,6 +1434,7 @@ int main() {
     talent_transactions(temporary.path / "talents.sqlite");
     deferred_equipment_slots(temporary.path / "deferred-slots.sqlite");
     equipment_slots_migration(temporary.path / "slot-migration.sqlite");
+    talent_presets_and_ui_preferences(temporary.path / "talent-presets.sqlite");
     std::cout
         << "Guest identity, pickup transactions, concurrency, rollback, restart and migrations passed\n";
   } catch (const std::exception& error) {

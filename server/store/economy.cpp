@@ -384,6 +384,206 @@ EconomyResult Guests::change_talents(const std::string& token, const std::string
   return write.commit_success();
 }
 
+namespace {
+std::string encode_talent_set(const core::TalentSet& talents) {
+  std::string out;
+  bool first = true;
+  for (const auto id : talents) {
+    if (!first) out += ',';
+    first = false;
+    out += std::to_string(id);
+  }
+  return out;
+}
+
+std::optional<core::TalentSet> decode_talent_set(std::string_view text) {
+  core::TalentSet result;
+  if (text.empty()) return result;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const auto comma = text.find(',', pos);
+    const auto part =
+        comma == std::string_view::npos ? text.substr(pos) : text.substr(pos, comma - pos);
+    if (part.empty()) return std::nullopt;
+    std::uint64_t value{};
+    for (const char ch : part) {
+      if (ch < '0' || ch > '9') return std::nullopt;
+      value = value * 10 + static_cast<std::uint64_t>(ch - '0');
+      if (value > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
+    }
+    const auto id = static_cast<std::uint32_t>(value);
+    if (!core::talent_definition(id)) return std::nullopt;
+    result.insert(id);
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return result;
+}
+
+bool valid_talent_dependencies(const core::TalentSet& talents) {
+  for (const auto id : talents) {
+    const auto* def = core::talent_definition(id);
+    if (!def) return false;
+    for (const auto dep : def->deps) {
+      if (!talents.contains(dep)) return false;
+    }
+  }
+  return true;
+}
+
+PlayerUiPreferences read_ui_preferences(sqlite3* db, const std::string& token) {
+  PlayerUiPreferences result;
+  Statement query(
+      db,
+      "SELECT auto_switch_talents,hide_low_rarity_drops,active_talent_preset "
+      "FROM player_ui_preferences WHERE account=?1",
+      token);
+  if (query.step() == SQLITE_ROW) {
+    result.auto_switch_talents = sqlite3_column_int(query.value, 0) != 0;
+    result.hide_low_rarity_drops = sqlite3_column_int(query.value, 1) != 0;
+    result.active_talent_preset = sqlite3_column_int(query.value, 2);
+  }
+  return result;
+}
+
+void write_active_talent_preset(sqlite3* db, const std::string& token, int slot) {
+  run(db,
+      "INSERT INTO player_ui_preferences(account,active_talent_preset) VALUES(?1,?2) "
+      "ON CONFLICT(account) DO UPDATE SET active_talent_preset=excluded.active_talent_preset",
+      token, slot);
+}
+}  // namespace
+
+PlayerUiPreferences Guests::ui_preferences(const std::string& token) const {
+  if (memory_) return {};
+  std::lock_guard lock(mutex_);
+  return read_ui_preferences(db_, token);
+}
+
+bool Guests::save_ui_preferences(const std::string& token,
+                                 const PlayerUiPreferences& preferences) {
+  if (memory_) return false;
+  if (preferences.active_talent_preset < -1 || preferences.active_talent_preset > 4) {
+    return false;
+  }
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!has_profile(db_, token)) return false;
+  run(db_,
+      "INSERT INTO player_ui_preferences(account,auto_switch_talents,hide_low_rarity_drops,"
+      "active_talent_preset) VALUES(?1,?2,?3,?4) "
+      "ON CONFLICT(account) DO UPDATE SET "
+      "auto_switch_talents=excluded.auto_switch_talents,"
+      "hide_low_rarity_drops=excluded.hide_low_rarity_drops,"
+      "active_talent_preset=excluded.active_talent_preset",
+      token, preferences.auto_switch_talents ? 1 : 0, preferences.hide_low_rarity_drops ? 1 : 0,
+      preferences.active_talent_preset);
+  transaction.commit();
+  return true;
+}
+
+std::vector<TalentPreset> Guests::talent_presets(const std::string& token) const {
+  std::vector<TalentPreset> result;
+  if (memory_) return result;
+  std::lock_guard lock(mutex_);
+  Statement query(db_, "SELECT slot,talents FROM talent_presets WHERE account=?1 ORDER BY slot",
+                  token);
+  while (query.step() == SQLITE_ROW) {
+    const auto slot = static_cast<std::uint32_t>(sqlite3_column_int(query.value, 0));
+    const auto parsed = decode_talent_set(column_text(query.value, 1));
+    if (slot < 5 && parsed) {
+      result.push_back({slot, *parsed});
+    }
+  }
+  return result;
+}
+
+bool Guests::save_talent_preset(const std::string& token, std::uint32_t slot,
+                                std::optional<core::TalentSet> explicit_talents, bool set_active) {
+  if (memory_ || slot >= 5) return false;
+  if (explicit_talents && !valid_talent_dependencies(*explicit_talents)) return false;
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!has_profile(db_, token)) return false;
+  const auto snapshot = explicit_talents ? *explicit_talents : read_talents(db_, token);
+  if (!valid_talent_dependencies(snapshot)) return false;
+  run(db_,
+      "INSERT INTO talent_presets(account,slot,talents) VALUES(?1,?2,?3) "
+      "ON CONFLICT(account,slot) DO UPDATE SET talents=excluded.talents",
+      token, slot, encode_talent_set(snapshot));
+  if (set_active) {
+    write_active_talent_preset(db_, token, static_cast<int>(slot));
+  }
+  transaction.commit();
+  return true;
+}
+
+bool Guests::delete_talent_preset(const std::string& token, std::uint32_t slot) {
+  if (memory_ || slot >= 5) return false;
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!has_profile(db_, token)) return false;
+  run(db_, "DELETE FROM talent_presets WHERE account=?1 AND slot=?2", token, slot);
+  const auto prefs = read_ui_preferences(db_, token);
+  if (prefs.active_talent_preset == static_cast<int>(slot)) {
+    write_active_talent_preset(db_, token, -1);
+  }
+  transaction.commit();
+  return true;
+}
+
+EconomyResult Guests::apply_talent_preset(const std::string& token, std::uint32_t slot,
+                                          std::uint32_t minimum_slots) {
+  if (memory_) return TransientStore::rejected("unavailable-in-rift");
+  if (slot >= 5 || minimum_slots > limits::maximum_active_loadout_slots) {
+    return rejected("invalid-talent-preset");
+  }
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  Statement profile(db_, "SELECT experience FROM profiles WHERE account=?1", token);
+  if (profile.step() != SQLITE_ROW) {
+    return rejected("unknown-account");
+  }
+  const auto level = core::level_from_experience(sqlite3_column_int64(profile.value, 0));
+  Statement query(db_, "SELECT talents FROM talent_presets WHERE account=?1 AND slot=?2", token,
+                  slot);
+  if (query.step() != SQLITE_ROW) {
+    return rejected("preset-not-found");
+  }
+  const auto parsed = decode_talent_set(column_text(query.value, 0));
+  if (!parsed || !valid_talent_dependencies(*parsed)) {
+    return rejected("invalid-talent-preset");
+  }
+  if (!within_talent_budget(*parsed, level)) {
+    return rejected("insufficient-talent-points");
+  }
+  const auto old_slots = read_equipment_slots(db_, token);
+  run(db_, "DELETE FROM talents WHERE account=?1", token);
+  for (const auto id : *parsed) {
+    run(db_, "INSERT INTO talents(account,id) VALUES(?1,?2)", token, id);
+  }
+  const auto new_slots = std::max<std::size_t>(minimum_slots, core::talent_effects(*parsed).slots);
+  if (new_slots != old_slots) {
+    remap_equipment(db_, token, old_slots, new_slots, InventoryCheck::already_owned);
+  }
+  write_active_talent_preset(db_, token, static_cast<int>(slot));
+  run(db_,
+      "UPDATE profiles SET version=version+1 WHERE account=?1 "
+      "AND version<9223372036854775807",
+      token);
+  if (sqlite3_changes(db_) != 1) {
+    throw std::runtime_error("Economy profile version exhausted");
+  }
+  Statement version(db_, "SELECT version FROM profiles WHERE account=?1", token);
+  version.step();
+  EconomyResult result;
+  result.committed = true;
+  result.success = true;
+  result.version = static_cast<std::uint64_t>(sqlite3_column_int64(version.value, 0));
+  transaction.commit();
+  return result;
+}
+
 EconomyResult Guests::change_equipment(const std::string& token, const std::string& key,
                                        std::uint32_t operation,
                                        const std::vector<EquipmentEntry>& items,

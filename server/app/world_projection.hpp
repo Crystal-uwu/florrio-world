@@ -17,6 +17,14 @@ inline core::Vec2 world_interest_extents(const LogicalSession& state) {
          core::Vec2{128, 128};
 }
 
+inline core::Vec2 world_interest_center(const LogicalSession& state, core::Vec2 player_position) {
+  if (state.camera_glide && state.world_baseline && !state.spawn_pending) {
+    return {(player_position.x + static_cast<double>(state.entity_x)) * 0.5,
+            (player_position.y + static_cast<double>(state.entity_y)) * 0.5};
+  }
+  return player_position;
+}
+
 // Event pointers borrow the same immutable publication as PublishViews.
 struct PublishEvents {
   using List = std::vector<const world::WorldEvent*>;
@@ -95,6 +103,7 @@ void append_shop_projection(LogicalSession& state, std::vector<Bytes>& records, 
 void append_pyramid_map_command(LogicalSession& state, std::vector<Bytes>& commands,
                                 bool force = false);
 void append_transfer_motion(LogicalSession& state, double seconds, std::vector<Bytes>& records);
+bool all_split_parts_dead(const LogicalSession& state);
 void begin_abandon_view(LogicalSession& state, bool leaving_dead);
 std::vector<Bytes> abandon_view_records(LogicalSession& state, double seconds);
 std::vector<Bytes> start_page_records(LogicalSession& state);

@@ -32,7 +32,22 @@ wire::Equipment stored_equipment(store::Guests& guests, const std::string& ident
 void refresh_loadout(LogicalSession& state, store::Guests& guests) {
   state.last_equipment.erase(state.body);
   state.last_talents.erase(state.body);
-  state.equipment = stored_equipment(guests, state.identity);
+  const auto persisted = stored_equipment(guests, state.identity);
+  if (state.is_split()) {
+    auto& primary = state.split_parts[0];
+    primary.equipment = persisted;
+    primary.talents = guests.talents(state.identity);
+    state.last_equipment.erase(primary.body);
+    state.last_talents.erase(primary.body);
+    if (state.active_split_part == 0) {
+      state.equipment = persisted;
+    }
+    if (state.world) {
+      state.world->enqueue_loadout(state.account, world_loadout(persisted));
+    }
+    return;
+  }
+  state.equipment = persisted;
   state.deferred_equipment_resize =
       !guests.transient() &&
       guests.equipment_slots(state.identity) !=
@@ -190,6 +205,7 @@ bool Session::append_profile_commands(std::vector<wire::ReliableCommand>& comman
   commands.push_back({++state.reliable_sequence, wire::profile_command(profile)});
   state.sent_profile_version = state.profile_version;
   state.ban_profile_pending = false;
+  state.profile_refresh_pending = false;
   state.track_profile(tick);
   return true;
 }
@@ -230,6 +246,13 @@ wire::GuestProfile stored_profile(store::Guests& guests, const LogicalSession& s
   }
   if (read_version) *read_version = cached->version;
   auto result = cached->profile;
+  if (state.is_split() && state.active_split_part > 0 &&
+      state.active_split_part < state.split_parts.size()) {
+    result.talents.fill(0);
+    for (const auto id : state.split_parts[state.active_split_part].talents) {
+      result.talents.at(id / 8) |= static_cast<std::uint8_t>(1u << (id % 8));
+    }
+  }
   if (guests.transient()) result.experience = 0;
   result.nickname = state.name;
   result.ban_until = state.ban_until;
@@ -300,6 +323,7 @@ void Sessions::bind_identity(LogicalSession& state, const std::string& identity)
   state.ban_until = guests_.ban_until(identity, unix_seconds());
   state.ban_applied = false;
   state.social_settings = guests_.social_settings(identity);
+  state.ui_preferences = guests_.ui_preferences(identity);
   const auto settings = guests_.settings(identity);
   state.hide_other_petals = settings.hide_other_petals;
   state.selected_loadout = static_cast<std::uint8_t>(settings.selected_loadout.value_or(0));
@@ -308,6 +332,11 @@ void Sessions::bind_identity(LogicalSession& state, const std::string& identity)
   guests_.settle_equipment_slots(identity);
   state.equipment = stored_equipment(guests_, identity);
   state.deferred_equipment_resize = false;
+  state.split_parts.clear();
+  state.active_split_part = 0;
+  state.last_split_handles.clear();
+  state.base_player_handle = limits::first_player_entity_handle;
+  state.entity_handle = state.base_player_handle;
   const auto saved_world = guests_.world_progress(identity);
   if (router_) {
     router_->restore_hel_until(state.account, guests_.hel_until(identity));
@@ -390,6 +419,103 @@ void Sessions::refresh_admin_profile(const std::string& identity) {
     enqueue_progression(*state, guests_);
   }
   refresh_loadout(*state, guests_);
+}
+
+store::PlayerUiPreferences Sessions::ui_preferences(const std::string& identity) const {
+  return guests_.ui_preferences(identity);
+}
+
+bool Sessions::set_ui_preferences(const std::string& identity,
+                                  std::optional<bool> auto_switch_talents,
+                                  std::optional<bool> hide_low_rarity_drops) {
+  auto prefs = guests_.ui_preferences(identity);
+  if (auto_switch_talents) prefs.auto_switch_talents = *auto_switch_talents;
+  if (hide_low_rarity_drops) prefs.hide_low_rarity_drops = *hide_low_rarity_drops;
+  if (!guests_.save_ui_preferences(identity, prefs)) {
+    return false;
+  }
+  for (const auto& [token, state] : sessions_) {
+    if (state->identity == identity) {
+      state->ui_preferences = prefs;
+    }
+  }
+  return true;
+}
+
+Sessions::TalentPresetsState Sessions::talent_presets_state(const std::string& identity) const {
+  TalentPresetsState state;
+  const auto prefs = guests_.ui_preferences(identity);
+  state.active_slot = prefs.active_talent_preset;
+  state.presets = guests_.talent_presets(identity);
+  return state;
+}
+
+Sessions::TalentPresetsState Sessions::mutate_talent_preset(const std::string& identity,
+                                                            std::string_view action,
+                                                            std::uint32_t slot) {
+  TalentPresetsState response;
+  if (slot >= 5) {
+    response.ok = false;
+    response.error = "invalid-talent-preset";
+    return response;
+  }
+  const auto found = by_identity_.find(identity);
+  const auto live = found == by_identity_.end() ? nullptr : found->second.lock();
+  if (action == "save") {
+    if (!guests_.save_talent_preset(identity, slot, std::nullopt, true)) {
+      response.ok = false;
+      response.error = guests_.transient() ? "unavailable-in-rift" : "unknown-account";
+      return response;
+    }
+    if (live) live->ui_preferences.active_talent_preset = static_cast<int>(slot);
+  } else if (action == "delete") {
+    if (!guests_.delete_talent_preset(identity, slot)) {
+      response.ok = false;
+      response.error = guests_.transient() ? "unavailable-in-rift" : "unknown-account";
+      return response;
+    }
+    if (live && live->ui_preferences.active_talent_preset == static_cast<int>(slot)) {
+      live->ui_preferences.active_talent_preset = -1;
+    }
+  } else if (action == "load") {
+    const auto prefs = guests_.ui_preferences(identity);
+    const auto existing = guests_.talent_presets(identity);
+    if (guests_.settings(identity).auto_save && prefs.active_talent_preset >= 0 &&
+        prefs.active_talent_preset < 5 &&
+        static_cast<std::uint32_t>(prefs.active_talent_preset) != slot) {
+      const bool active_saved = std::any_of(existing.begin(), existing.end(), [&](const auto& p) {
+        return p.slot == static_cast<std::uint32_t>(prefs.active_talent_preset);
+      });
+      if (active_saved) {
+        guests_.save_talent_preset(identity, static_cast<std::uint32_t>(prefs.active_talent_preset),
+                                   std::nullopt, false);
+      }
+    }
+    const auto locked = live && live->playing && live->world
+                            ? live->world->locked_bandage_slot(live->account)
+                            : std::nullopt;
+    const auto outcome = guests_.apply_talent_preset(
+        identity, slot, locked ? static_cast<std::uint32_t>(*locked + 1) : 0);
+    if (!outcome.committed) {
+      response.ok = false;
+      response.error = outcome.error.empty() ? "talent-preset-failed" : outcome.error;
+      return response;
+    }
+    if (live) {
+      live->ui_preferences.active_talent_preset = static_cast<int>(slot);
+      live->profile_version = std::max(live->profile_version, outcome.version);
+      if (live->world) {
+        enqueue_progression(*live, guests_);
+      }
+      clear_petal_slots(*live, live->pending_deletions);
+      refresh_loadout(*live, guests_);
+    }
+  } else {
+    response.ok = false;
+    response.error = "invalid-request";
+    return response;
+  }
+  return talent_presets_state(identity);
 }
 
 void Sessions::refresh_admin_ban(const std::string& identity) {
@@ -644,7 +770,7 @@ std::string Session::select_start_map(std::uint32_t selector) {
     return "map-unavailable";
   }
   state_->world_progress_pending = true;
-  sync_world();
+  sync_world(true);
   return {};
 }
 

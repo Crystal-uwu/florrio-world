@@ -193,6 +193,12 @@ struct EntityProfile {
   std::shared_ptr<const NpcEquipment> npc_equipment;
   // Current Hel life: mob XP awarded by the ordinary loot qualification.
   std::uint64_t hel_score{};
+  // Wild Digger spawner tracking: stays separate from `owner` so wild Diggers
+  // still pay out mob loot/XP and can turn into hostile Corrupted Diggers when
+  // their spawner equips Corruption of any rarity.
+  core::AccountId digger_owner;
+  core::LifeId digger_owner_life;
+  bool corrupted_digger{};
 };
 
 // Per-mob decision state. Kept outside EntityProfile so projection code never
@@ -300,6 +306,7 @@ struct MobBrain {
 };
 
 [[nodiscard]] inline bool is_friendly_body(const EntityProfile& profile) {
+  if (profile.corrupted_digger) return false;
   return profile.kind == EntityKind::player || profile.owner.valid() ||
          (profile.kind == EntityKind::mob && profile.mob == Mob::digger);
 }
@@ -399,6 +406,7 @@ struct WorldEntityView {
   PlayerStatusBars status_bars{};
   bool invisible{};
   std::optional<Rarity> goggles_rarity;
+  std::uint8_t flower_skin{};
 };
 
 struct PetalStateView {

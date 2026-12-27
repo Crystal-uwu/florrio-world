@@ -36,7 +36,9 @@ std::optional<WorldEntityView> WorldInstance::view(core::EntityId id) const {
   if (brain) {
     segment_leader = brain->attached.valid() ? brain->attached : brain->leader;
     mob_state = static_cast<std::uint8_t>(
-        (brain->aggro ? 1 : 0) | (brain->lay_pause_until > elapsed_ || brain->defensive ? 2 : 0));
+        (brain->aggro ? 1 : 0) |
+        (brain->lay_pause_until > elapsed_ || brain->defensive ? 2 : 0) |
+        (value->corrupted_digger ? 4 : 0));
     if (brain->shooter_special != ShooterSpecial::none && elapsed_ + 1e-9 < brain->special_started) {
       mob_state |= brain->shooter_special == ShooterSpecial::summon ? 2 : 4;
     }
@@ -194,7 +196,8 @@ std::optional<WorldEntityView> WorldInstance::view(core::EntityId id) const {
       value->hel_score,
       status_bars,
       value->invisible,
-      player && pstats ? pstats->goggles_rarity : std::nullopt};
+      player && pstats ? pstats->goggles_rarity : std::nullopt,
+      player ? flower_skin(player->account) : std::uint8_t{}};
 }
 
 HelScoreboard WorldInstance::hel_scoreboard() const {
@@ -205,6 +208,7 @@ HelScoreboard WorldInstance::hel_scoreboard() const {
   };
   result.leaders.reserve(10);
   players_.for_each_present([&](const auto& player) {
+    if (owner_account(player.account) != player.account) return;
     const auto* body = store_.find(player.body);
     const auto* flower = profile(player.body);
     if (player.phase != sim::PlayerPhase::alive || !body || !body->alive || !flower) return;

@@ -95,8 +95,12 @@ struct LogicalSession {
   std::shared_ptr<const GuildRoster> projected_roster;
   std::vector<std::uint32_t> projected_guild_flowers;
   core::WorldInstanceId projected_guild_world;
+  std::size_t guild_page{};
+  std::size_t projected_guild_page{};
+  bool projected_guild_officer{};
   std::vector<core::AccountId> squad_accounts, guild_accounts;
   store::SocialSettings social_settings;
+  store::PlayerUiPreferences ui_preferences;
   bool hide_other_petals{};
   double chat_credit{8};
   std::chrono::steady_clock::time_point chat_refilled{std::chrono::steady_clock::now()};
@@ -142,6 +146,41 @@ struct LogicalSession {
   std::uint64_t publisher_connection{};
   core::LifeId life;
   core::EntityId body;
+  struct SplitPartState {
+    core::AccountId account;
+    core::ConnectionId connection;
+    core::LifeId life;
+    core::EntityId body;
+    wire::Equipment equipment{};
+    core::TalentSet talents;
+    std::uint8_t selected_loadout{};
+  };
+  std::vector<SplitPartState> split_parts;
+  std::size_t active_split_part{};
+  std::vector<std::uint32_t> last_split_handles;
+  bool camera_glide{};
+  std::optional<sim::PlayerInput> last_input;
+  std::uint32_t base_player_handle{limits::first_player_entity_handle};
+  [[nodiscard]] bool is_split() const { return split_parts.size() >= 2; }
+  [[nodiscard]] core::AccountId active_account() const {
+    return is_split() && active_split_part < split_parts.size()
+               ? split_parts[active_split_part].account
+               : account;
+  }
+  [[nodiscard]] core::ConnectionId active_connection(std::uint64_t fallback = 0) const {
+    const auto base = core::ConnectionId(control_connection != 0 ? control_connection : fallback);
+    if (is_split() && active_split_part > 0 && active_split_part < split_parts.size()) {
+      return world::split_part_connection(base, static_cast<std::uint8_t>(active_split_part));
+    }
+    return base;
+  }
+  [[nodiscard]] bool owns_account(core::AccountId id) const {
+    if (id == account) return true;
+    for (const auto& part : split_parts) {
+      if (part.account == id) return true;
+    }
+    return false;
+  }
   struct PendingForge {
     std::string operation;
     std::uint32_t type{};
@@ -190,6 +229,7 @@ struct LogicalSession {
   };
   std::map<core::EntityId, RetiringEntity> retiring_entities;
   std::uint64_t profile_version{}, sent_profile_version{}, event_cursor{};
+  bool profile_refresh_pending{};
   // A later profile must not postpone retirement of an earlier, acknowledged one.
   struct ProfileDelivery {
     std::uint32_t tick;
@@ -436,6 +476,44 @@ class Sessions {
   }
   std::size_t broadcast_notice(std::string_view message, std::array<std::uint8_t, 3> color);
   bool set_super_craft_chat(const std::string& identity, bool enabled);
+  struct GuildUiState {
+    bool in_guild{};
+    std::string name, tag, leader_name;
+    std::size_t total_members{};
+    std::size_t max_members{store::limits::maximum_guild_members};
+    std::size_t page{};
+    std::size_t page_count{1};
+    std::size_t page_size{wire::limits::guild_capacity};
+    std::size_t officer_count{};
+    std::size_t max_officers{store::limits::maximum_guild_officers};
+    bool is_leader{};
+    bool is_officer{};
+    std::vector<std::string> officer_names;
+    std::vector<std::string> member_names;
+  };
+  struct GuildUiMutation {
+    bool ok{};
+    int status{200};
+    std::string error;
+    GuildUiState state;
+  };
+  [[nodiscard]] GuildUiState guild_ui_state(const std::string& identity) const;
+  GuildUiState set_guild_page(const std::string& identity, std::size_t page);
+  GuildUiMutation set_guild_officer_by_name(const std::string& identity,
+                                            std::string_view target_name, bool promote);
+  GuildUiMutation execute_guild_command(const std::string& identity, std::string_view command);
+  [[nodiscard]] store::PlayerUiPreferences ui_preferences(const std::string& identity) const;
+  bool set_ui_preferences(const std::string& identity, std::optional<bool> auto_switch_talents,
+                          std::optional<bool> hide_low_rarity_drops);
+  struct TalentPresetsState {
+    bool ok{true};
+    int active_slot{-1};
+    std::vector<store::TalentPreset> presets;
+    std::string error;
+  };
+  [[nodiscard]] TalentPresetsState talent_presets_state(const std::string& identity) const;
+  TalentPresetsState mutate_talent_preset(const std::string& identity, std::string_view action,
+                                          std::uint32_t slot);
   [[nodiscard]] bool rift_mode() const { return guests_.transient(); }
   bool join_rift(LogicalSession& state);
   bool revive_rift(LogicalSession& state);
@@ -529,6 +607,7 @@ class Sessions {
   void chat_message(LogicalSession& state, std::string message, ChatChannel channel,
                     const std::string& target);
   bool handle_admin_chat_command(LogicalSession& state, std::string_view message);
+  bool handle_guild_chat_command(LogicalSession& state, std::string_view message);
   bool invite_squad(LogicalSession& state, const std::string& target);
   void join_squad(Squad& squad, LogicalSession& state);
   void accept_squad(LogicalSession& state);
@@ -600,6 +679,15 @@ class Session {
   void handle_passkey(const wire::ClientRequest& request, Feedback& feedback);
   void handle_settings(const wire::ClientRequest& request, Feedback& feedback);
   void handle_equipment(const wire::ClientRequest& request, Feedback& feedback);
+  void begin_split(std::uint8_t splitter_rarity);
+  void sync_split_world();
+  void cycle_split_part();
+  void unsplit_session(bool preserve_active_position = true);
+  bool handle_split_equipment(const wire::ClientRequest& request,
+                              const std::vector<store::EquipmentEntry>& items,
+                              std::optional<std::uint32_t> loadout_index, Feedback& feedback);
+  bool handle_split_talents(const wire::ClientRequest& request,
+                            std::optional<std::uint32_t> talent, Feedback& feedback);
   void handle_npc(const wire::ClientRequest& request, Feedback& feedback);
   void finish_forge();
   Result unsupported(std::uint64_t code, std::string reason);
@@ -617,7 +705,7 @@ class Session {
   void append_profile_update(std::vector<Bytes>& frames, std::uint32_t tick);
   void refresh_equipment();
   std::string select_start_map(std::uint32_t selector);
-  void sync_world();
+  void sync_world(bool force_home_reset = false);
   void settle_equipment_slots();
   void persist_world_progress();
 };

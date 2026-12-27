@@ -12,6 +12,10 @@ namespace florr::world {
 void WorldInstance::expire_account(core::AccountId account) {
   // Home-map selection can be followed by Ready in the same request batch.
   // Release source authority now, including a not-yet-applied join.
+  if (split_groups_.contains(account)) {
+    clear_split_group(account, false);
+  }
+  split_part_owner_.erase(account);
   const auto clear_connection = [this](core::ConnectionId connection) {
     input_queue_.erase(connection);
     respawn_queue_.erase(connection);
@@ -229,6 +233,9 @@ void WorldInstance::apply_leave(const LeaveQueueEntry& entry) {
     return;
   }
   if (result.bodyRemoved) {
+    if (split_groups_.contains(account)) {
+      clear_split_group(account, false);
+    }
     if (entry.kind != sim::LeaveKind::transfer) second_chance_ready_.erase(account);
     unrevivable_until_.erase(account);
     unrevivable_duration_.erase(account);
@@ -559,7 +566,8 @@ bool WorldInstance::rescue_player(core::LifeId rescuer_life, core::LifeId target
   respawn_queue_.erase(target_connection);
   record(event::Rescue{protection, {source_id, source_account, rescuer_life}},
          revived.body, revived.life, spawn);
-  queue_chat(PlayerRevivedAnnouncement{target_account, source_account, source_mob});
+  queue_chat(PlayerRevivedAnnouncement{owner_account(target_account), owner_account(source_account),
+                                       source_mob});
   return true;
 }
 
@@ -769,6 +777,235 @@ void WorldInstance::update_knockback(double dt, const TickTasks& tasks) {
   });
   for (const auto& block : moved) {
     for (const auto entity : block) refresh_entity_query(entity);
+  }
+}
+
+bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId base_connection,
+                                     std::size_t part_count, std::size_t active_index,
+                                     std::span<const Loadout> part_loadouts,
+                                     std::span<const TalentSet> part_talents) {
+  if (!owner.valid() || !base_connection.valid() || part_count < 2 || part_count > 3 ||
+      part_loadouts.size() != part_count || part_talents.size() != part_count) {
+    return false;
+  }
+  const auto* base = players_.find_account(owner);
+  if (!base || base->phase == sim::PlayerPhase::departed || !base->body.valid()) {
+    return false;
+  }
+  auto& group = split_groups_[owner];
+  bool topology_changed = group.parts.size() != part_count;
+  if (group.parts.empty()) {
+    group.parts.push_back(owner);
+  }
+  while (group.parts.size() > part_count) {
+    const auto dropped = group.parts.back();
+    group.parts.pop_back();
+    split_part_owner_.erase(dropped);
+    expire_account(dropped);
+  }
+  core::Vec2 anchor = spawn_point();
+  const auto active_for_anchor = std::min(active_index, group.parts.size() - 1);
+  if (const auto* active_player = players_.find_account(group.parts[active_for_anchor])) {
+    if (const auto* active_body = store_.find(active_player->body)) {
+      anchor = active_body->position;
+    }
+  } else if (const auto* base_body = store_.find(base->body)) {
+    anchor = base_body->position;
+  }
+  const auto owner_name = names_.find(owner);
+  const auto owner_level = player_level(owner);
+  const auto owner_rift_slots = rift_slots_.find(owner);
+  for (std::size_t idx = 1; idx < part_count; ++idx) {
+    const auto part_acc = split_part_account(owner, static_cast<std::uint8_t>(idx));
+    const auto part_conn = split_part_connection(base_connection, static_cast<std::uint8_t>(idx));
+    if (idx >= group.parts.size()) {
+      group.parts.push_back(part_acc);
+    } else {
+      group.parts[idx] = part_acc;
+    }
+    split_part_owner_[part_acc] = owner;
+    if (owner_name != names_.end()) {
+      names_[part_acc] = owner_name->second;
+    }
+    levels_[part_acc] = owner_level;
+    if (owner_rift_slots != rift_slots_.end()) {
+      rift_slots_[part_acc] = owner_rift_slots->second;
+    }
+    const auto* existing = players_.find_account(part_acc);
+    if (!existing || existing->phase == sim::PlayerPhase::departed || !existing->body.valid()) {
+      if (!catalog_->rift_mode()) {
+        talents_.insert_or_assign(part_acc, ActiveTalents{part_talents[idx]});
+        pending_talents_.erase(part_acc);
+      }
+      loadouts_[part_acc] = part_loadouts[idx];
+      pending_loadouts_.erase(part_acc);
+      const core::Vec2 offset =
+          idx == 1 ? core::Vec2{55.0, 0.0} : core::Vec2{-55.0, 35.0};
+      auto spawn = safe_near(anchor + offset, 128);
+      if (!spawn) spawn = safe_near(anchor, 256);
+      const auto point = spawn.value_or(anchor);
+      const auto joined = players_.join(part_acc, part_conn, point);
+      topology_changed = topology_changed || joined.ok;
+      if (joined.ok && !profile(joined.body)) {
+        profiles_[joined.body] = new_player_profile(part_acc, joined.life);
+        refresh_entity_query(joined.body);
+        start_hel_second_chance_cooldown(part_acc);
+        equip_initial_petals(joined.life);
+        recompute_player_stats(joined.life);
+        profiles_.at(joined.body).health = profiles_.at(joined.body).max_health;
+        profiles_.at(joined.body).status.invulnerable_until =
+            elapsed_ + combat_rules_.respawn_protection;
+        recharge_petals(joined.life);
+        record(event::Join{}, joined.body, joined.life, point);
+      }
+    } else {
+      if (existing->controller != part_conn) {
+        (void)players_.join(part_acc, part_conn, anchor);
+      }
+      if (!catalog_->rift_mode() && player_talents(part_acc) != part_talents[idx]) {
+        pending_talents_[part_acc] = part_talents[idx];
+      }
+      if (const auto* saved = loadout(part_acc); !saved || *saved != part_loadouts[idx]) {
+        pending_loadouts_[part_acc] = part_loadouts[idx];
+      }
+    }
+  }
+  group.active_index = std::min(active_index, part_count - 1);
+  if (topology_changed) interest_index_state_ = InterestIndex::pending;
+  return true;
+}
+
+void WorldInstance::set_split_active(core::AccountId owner, std::size_t active_index) {
+  const auto found = split_groups_.find(owner);
+  if (found == split_groups_.end() || active_index >= found->second.parts.size()) {
+    return;
+  }
+  auto& group = found->second;
+  if (group.active_index != active_index && group.active_index < group.parts.size()) {
+    if (const auto* previous = players_.find_account(group.parts[group.active_index])) {
+      if (previous->controller.valid()) {
+        input_queue_.erase(previous->controller);
+      }
+      if (previous->phase == sim::PlayerPhase::alive) {
+        if (const auto* body = store_.find(previous->body)) {
+          (void)players_.relocate(previous->life, body->position);
+        }
+      }
+    }
+  }
+  group.active_index = active_index;
+}
+
+void WorldInstance::clear_split_group(core::AccountId owner, bool preserve_active_position) {
+  const auto found = split_groups_.find(owner);
+  if (found == split_groups_.end()) {
+    return;
+  }
+  const auto group = std::move(found->second);
+  split_groups_.erase(found);
+  if (preserve_active_position && group.active_index > 0 &&
+      group.active_index < group.parts.size()) {
+    const auto* active = players_.find_account(group.parts[group.active_index]);
+    const auto* active_body = active ? store_.find(active->body) : nullptr;
+    const auto* active_profile = active_body ? profile(active_body->id) : nullptr;
+    const auto* base = players_.find_account(owner);
+    if (active && active->phase == sim::PlayerPhase::alive && active_body && active_profile && base) {
+      const auto target_pos = active_body->position;
+      const double target_health = active_profile->health;
+      if (base->phase == sim::PlayerPhase::alive) {
+        if (players_.relocate(base->life, target_pos)) {
+          refresh_entity_query(base->body);
+        }
+      } else if (base->phase == sim::PlayerPhase::dead && base->controller.valid()) {
+        const auto old_body = base->body;
+        const auto old_life = base->life;
+        const auto revived = players_.respawn(base->controller, old_life, target_pos);
+        if (revived.ok) {
+          remove_owned_entities(old_life);
+          profiles_.erase(old_body);
+          auto next = new_player_profile(owner, revived.life);
+          next.previous_position = target_pos;
+          next.status.invulnerable_until = elapsed_ + combat_rules_.respawn_protection;
+          profiles_[revived.body] = std::move(next);
+          refresh_entity_query(revived.body);
+          equip_initial_petals(revived.life);
+          recompute_player_stats(revived.life);
+          auto& prof = profiles_.at(revived.body);
+          prof.health = std::clamp(target_health, 1.0, prof.max_health);
+          unrevivable_until_.erase(owner);
+          unrevivable_duration_.erase(owner);
+          record(event::Respawn{}, revived.body, revived.life, target_pos);
+        }
+      }
+    }
+  }
+  for (std::size_t idx = 1; idx < group.parts.size(); ++idx) {
+    split_part_owner_.erase(group.parts[idx]);
+    expire_account(group.parts[idx]);
+  }
+  interest_index_state_ = InterestIndex::unavailable;
+}
+
+void WorldInstance::update_split_groups(double dt) {
+  if (split_groups_.empty()) return;
+  constexpr double max_split_tether = 1200.0;
+  constexpr double corpse_tether = 64.0;
+  for (const auto& [owner, group] : split_groups_) {
+    (void)owner;
+    if (group.parts.size() < 2) continue;
+    std::size_t anchor_index = std::min(group.active_index, group.parts.size() - 1);
+    const auto* anchor_player = players_.find_account(group.parts[anchor_index]);
+    if (!anchor_player || anchor_player->phase != sim::PlayerPhase::alive ||
+        !store_.find(anchor_player->body)) {
+      for (std::size_t idx = 0; idx < group.parts.size(); ++idx) {
+        if (const auto* candidate = players_.find_account(group.parts[idx]);
+            candidate && candidate->phase == sim::PlayerPhase::alive &&
+            store_.find(candidate->body)) {
+          anchor_index = idx;
+          anchor_player = candidate;
+          break;
+        }
+      }
+    }
+    const auto* anchor_body = anchor_player ? store_.find(anchor_player->body) : nullptr;
+    if (!anchor_player || !anchor_body) continue;
+    const bool anchor_alive = anchor_player->phase == sim::PlayerPhase::alive;
+    const auto anchor_pos = anchor_body->position;
+    for (std::size_t idx = 0; idx < group.parts.size(); ++idx) {
+      if (idx == anchor_index) continue;
+      const auto* part = players_.find_account(group.parts[idx]);
+      auto* body = part ? store_.find(part->body) : nullptr;
+      if (!part || !body || part->phase == sim::PlayerPhase::departed) continue;
+      const auto delta = anchor_pos - body->position;
+      const double distance = delta.length();
+      if (part->phase == sim::PlayerPhase::alive) {
+        if (distance <= max_split_tether) continue;
+        const double excess = distance - max_split_tether;
+        const double speed = 312.5 * std::max(0.5, player_stats(part->life).speed_multiplier);
+        const double pull = std::min(excess + speed * dt,
+                                     std::max(speed * dt, excess * std::min(1.0, 6.0 * dt)));
+        const auto step_vec = core::normalized_or(delta, {1, 0}, 1e-9) * pull;
+        const auto next = map_->resolve_move(body->position, step_vec, player_radius);
+        if (next != body->position) {
+          body->position = next;
+          refresh_entity_query(body->id);
+        } else if (distance > max_split_tether * 2.0) {
+          if (const auto snapped = safe_near(anchor_pos, 128, nullptr, body->id)) {
+            body->position = *snapped;
+            refresh_entity_query(body->id);
+          }
+        }
+      } else if (part->phase == sim::PlayerPhase::dead && anchor_alive &&
+                 distance > corpse_tether) {
+        const double drift = std::min(distance - corpse_tether, 80.0 * dt);
+        const auto step_vec = core::normalized_or(delta, {1, 0}, 1e-9) * drift;
+        const auto next = map_->resolve_move(body->position, step_vec, player_radius);
+        if (next != body->position) {
+          body->position = next;
+          refresh_entity_query(body->id);
+        }
+      }
+    }
   }
 }
 

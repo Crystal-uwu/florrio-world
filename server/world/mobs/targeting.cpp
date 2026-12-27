@@ -29,7 +29,7 @@ double aggro_radius(const EntityProfile& mob, const MobBehavior& value) {
 }
 
 bool seeks_target(const EntityProfile& mob, const MobBehavior& value, const MobBrain& brain) {
-  return value.aggro == MobAggro::aggressive || brain.aggro ||
+  return mob.corrupted_digger || value.aggro == MobAggro::aggressive || brain.aggro ||
          (value.mechanics.contains("sightAggroMinRarity") &&
           client_rarity(mob.rarity) >= value.mechanic("sightAggroMinRarity")) ||
          (value.aggro == MobAggro::passive && brain.provoked);
@@ -385,7 +385,7 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
   if (!target && can_aggro && pyramid_illuminated(body->position, mob.radius) &&
       (!candidates.player_targets.empty() || !candidates.summoned_targets.empty() ||
        (mob.mob == Mob::mecha_flower && !candidates.non_mecha_generations.empty()) ||
-       mob.mob == Mob::gambler) &&
+       mob.mob == Mob::gambler || mob.corrupted_digger) &&
       seeks_target(mob, value, brain)) {
     const double radius = aggro_radius(mob, value);
     const double target_radius_factor = value.mechanic("aggroIncludesTargetRadius", 0);
@@ -433,7 +433,7 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
         if (const auto* candidate = profile(other->id)) consider(*other, *candidate);
       }
     };
-    if (mob.mob == Mob::gambler) {
+    if (mob.mob == Mob::gambler || mob.corrupted_digger) {
       consider_mobs({});
     } else if (!candidates.summon_generations.empty()) {
       consider_mobs(candidates.summon_generations);

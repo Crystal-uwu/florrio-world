@@ -203,6 +203,16 @@ inline std::vector<std::uint8_t> player_face_delta(std::uint32_t handle, bool at
       .u8(protocol::entity_field::gaze, gaze).finish();
 }
 
+// Native player sparse field 7 (52618cae f1568 -> player+16, f855 -> f616)
+// selects flower body/clip variants: 0 whole, 9..10 2-part split (Super),
+// 11..13 3-part split (Eternal/Unique).
+inline std::vector<std::uint8_t> player_skin_delta(std::uint32_t handle, std::uint8_t skin) {
+  if (!handle) {
+    throw std::runtime_error("Invalid player skin projection");
+  }
+  return SparseEntity(handle).u8(7U, skin).finish();
+}
+
 // The view component populates the world's view collection, one of the original
 // client's loading requirements. view_follow resolves a full entity handle.
 // Profile state and the other loading gates are satisfied by their own messages.
@@ -215,6 +225,27 @@ inline std::vector<std::uint8_t> view_delta(std::uint32_t handle, std::uint32_t 
       .u8(protocol::entity_field::view_flags, flags)
       .u32(protocol::entity_field::view_follow, follow_handle)
       .f32(protocol::entity_field::view_zoom, zoom).finish();
+}
+
+// Native view sparse field48 (52618cae f1568) populates the split-flower entity
+// list at view+80/+88 so the native client tracks equipped petals across every
+// split body (f581) and drives split-flower visuals without custom UI overlays.
+inline std::vector<std::uint8_t> view_split_entities_delta(
+    std::uint32_t handle, std::span<const std::uint32_t> followers) {
+  if (!handle) {
+    throw std::runtime_error("Invalid view split entities projection");
+  }
+  return SparseEntity(handle)
+      .field(48U, [followers](Writer& writer) {
+        writer.varuint(static_cast<std::uint32_t>(followers.size()));
+        if (!followers.empty()) {
+          for (const auto follower : followers) {
+            writer.varuint(1U ^ protocol::tags::xor_mask).u32(follower);
+          }
+          writer.varuint(protocol::tags::end);
+        }
+      })
+      .finish();
 }
 
 // The renderer reads the independent interpolated camera center from view state.

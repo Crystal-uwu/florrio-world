@@ -51,14 +51,25 @@ void retire_map(LogicalSession& state) {
 void Session::leave_world() {
   sessions_.cancel_squad_invites(state_->identity);
   state_->squad_accounts.clear();
-  const auto next_handle = next_player_handle(state_->entity_handle);
+  state_->base_player_handle = next_player_handle(state_->base_player_handle);
+  const auto next_handle = state_->base_player_handle;
   state_->guild_accounts.clear();
   if (auto* world = state_->world; world != nullptr) {
+    if (state_->is_split()) {
+      world->clear_split_group(state_->account, false);
+    }
     world->enqueue_leave(core::ConnectionId(state_->control_connection), sim::LeaveKind::voluntary);
     const auto spawn = world->spawn_point();
     state_->entity_x = static_cast<float>(spawn.x);
     state_->entity_y = static_cast<float>(spawn.y);
   }
+  if (state_->is_split()) {
+    state_->equipment = state_->split_parts[0].equipment;
+    state_->selected_loadout = state_->split_parts[0].selected_loadout;
+    state_->split_parts.clear();
+    state_->active_split_part = 0;
+  }
+  state_->last_split_handles.clear();
   for (const auto& [entity, handle] : state_->wire_handles) {
     (void)entity;
     state_->pending_deletions.push_back(handle);
@@ -86,7 +97,7 @@ void Session::leave_world() {
   }
 }
 
-void Session::sync_world() {
+void Session::sync_world(bool force_home_reset) {
   if (!state_) {
     return;
   }
@@ -101,6 +112,13 @@ void Session::sync_world() {
       state_->spawn_pending = false;
       state_->life = {};
       state_->body = {};
+      if (state_->is_split()) {
+        state_->equipment = state_->split_parts[0].equipment;
+        state_->selected_loadout = state_->split_parts[0].selected_loadout;
+        state_->split_parts.clear();
+        state_->active_split_part = 0;
+      }
+      state_->last_split_handles.clear();
       state_->pending_input.reset();
       state_->follow_pending = false;
       state_->world_baseline = false;
@@ -113,7 +131,7 @@ void Session::sync_world() {
     return;
   }
   auto* destination = sessions_.router_->world_for(state_->account);
-  if (!destination || destination == state_->world) {
+  if (!destination || (destination == state_->world && !(force_home_reset && !state_->playing))) {
     persist_world_progress();
     return;
   }
@@ -214,14 +232,29 @@ void Session::sync_world() {
   state_->transfer_animation = immediate_transfer ? LogicalSession::TransferAnimation::none
                                                   : LogicalSession::TransferAnimation::queued;
   state_->world = destination;
+  state_->last_split_handles.clear();
+  if (state_->is_split()) {
+    state_->active_split_part = 0;
+    state_->equipment = state_->split_parts[0].equipment;
+    state_->selected_loadout = state_->split_parts[0].selected_loadout;
+    for (auto& part : state_->split_parts) {
+      part.life = {};
+      part.body = {};
+    }
+  }
   enqueue_progression(*state_, sessions_.guests_);
   state_->world_progress_pending = true;
   if (const auto* player = destination->players().find_account(state_->account)) {
     if (state_->life != player->life) {
-      state_->entity_handle = next_player_handle(state_->entity_handle);
+      state_->base_player_handle = next_player_handle(state_->base_player_handle);
+      state_->entity_handle = state_->base_player_handle;
     }
     state_->life = player->life;
     state_->body = player->body;
+    if (state_->is_split()) {
+      state_->split_parts[0].life = player->life;
+      state_->split_parts[0].body = player->body;
+    }
     state_->follow_pending = true;
   }
   persist_world_progress();

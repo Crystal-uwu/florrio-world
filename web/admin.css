@@ -2631,8 +2631,20 @@ dialog::backdrop {
   border: 1px solid var(--border);
 }
 
+.ops-maps-table th:last-child,
+.ops-maps-table td.ops-map-actions-cell {
+  white-space: nowrap;
+}
+
 .ops-map-actions {
-  display: flex;
-  flex-wrap: wrap;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 6px;
+  white-space: nowrap;
+}
+
+.ops-map-actions .chip-btn {
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
