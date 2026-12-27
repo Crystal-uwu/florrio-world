@@ -648,6 +648,15 @@ std::string WorldRouter::selected_map(core::AccountId account) const {
   return found == selected_maps_.end() ? primary_.map().map_id() : found->second;
 }
 
+bool WorldRouter::remember_ready_map(core::AccountId account) {
+  // Returning to Ready commits the last main map without moving the player
+  // or clearing the checkpoint and submap entrance like a button click.
+  const auto main = last_main_maps_.find(account);
+  if (main == last_main_maps_.end() || main->second == selected_map(account)) return false;
+  selected_maps_[account] = main->second;
+  return true;
+}
+
 void WorldRouter::remember(core::AccountId account, world::WorldInstance& world) {
   owners_[account] = &world;
   if (world.map().map_id() == "crystal_room") retired_crystal_rooms_.erase(account);

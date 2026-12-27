@@ -1281,10 +1281,20 @@
       }
     }
   }
+  // In build 52618cae Continue sets f2240's death card state to -1 before
+  // leaving. Toolbar Abandon starts the same iris but skips that transition.
+  // Let f2240 animate the open card itself, without sending another request.
+  function syncDeathCardExit() {
+    const bytes = runtime.HEAPU8;
+    if (!bytes[6243802] || !bytes[6243732] || !bytes[5471396]) return;
+    const card = 5471220 >>> 2;
+    if (runtime.HEAPU32[card] === 0) runtime.HEAPU32[card] = 0xffffffff;
+  }
   const preMainLoop = runtime.preMainLoop;
   runtime.preMainLoop = function (...args) {
     // f665/f3618 read this native Skip flag; f1535 clears it on account reset.
     runtime.HEAPU8[4663825] = 1;
+    if (window.versionHash === '52618caec8c835bda88ce34c17aa6214ef3f7f84') syncDeathCardExit();
     syncPassiveMimics();
     syncSuperCraftChatEntries();
     return preMainLoop?.apply(this, args);

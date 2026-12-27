@@ -430,6 +430,7 @@ Result Session::resume_world() {
       state_->social_projection.clear();
       state_->start_page_pending = false;
       state_->start_page_map_pending = false;
+      state_->abandon_view.reset();
       ++state_->full_resyncs;
       ++state_->resync_count;
       state_->last_projection_tick = next_tick();
@@ -534,7 +535,14 @@ Result Session::tick_projection(const store::PublishProfiles& profiles, bool& ne
   if (state_->publisher_connection != connection_) {
     return resume_world();
   }
-  if (state_->start_page_pending) {
+  // f1925 closes the native iris over one second. The withdrawn life has
+  // already left the simulation. Only its final view is still being drawn.
+  const double closing = state_->abandon_view ? std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - state_->abandon_view->started).count() : 0;
+  if (state_->start_page_pending &&
+      (state_->start_page_map_pending || state_->transfer_pending || !state_->abandon_view ||
+       closing >= LogicalSession::AbandonView::duration)) {
+    state_->abandon_view.reset();
     if (state_->world_tick == std::numeric_limits<std::uint32_t>::max()) {
       throw std::runtime_error("World tick exhausted");
     }
@@ -584,7 +592,15 @@ Result Session::tick_projection(const store::PublishProfiles& profiles, bool& ne
   const auto tick = ++state_->world_tick;
   std::vector<Bytes> frames;
   append_profile_update(frames, tick);
-  frames.push_back(encode_snapshot(tick, {}, {}));
+  std::vector<Bytes> records;
+  if (state_->abandon_view && world_projection_credit(*state_)) {
+    records = abandon_view_records(*state_, closing);
+  }
+  frames.push_back(encode_snapshot(tick, {}, records));
+  if (!records.empty()) {
+    state_->last_projection_tick = tick;
+    state_->pending.push_back({std::move(records), {}, tick});
+  }
   sent_ += frames.size();
   return {std::move(frames), false, {}};
 }

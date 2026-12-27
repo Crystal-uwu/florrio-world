@@ -4,6 +4,7 @@ import path from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { readCombatScene, installNativeCanvasProbe, readNativeCanvasProbe } from './combat-observation.mjs';
 import { readWorld, waitWorld, waitVisibleWorld } from './world-observation.mjs';
+import { readPortalScene } from './map-observation.mjs';
 import { observedPage } from './browser.mjs';
 import { readNativeUi } from './native-ui.mjs';
 import { decodeObservedFrames, runReconnectCase } from './reconnect-test.mjs';
@@ -758,12 +759,36 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
         assert.equal(upright.secondaryHealth, 0);
         const abandon = async () => {
           const before = await session(o.group);
+          // A new flower can be visible before its first petal reload finishes.
+          await until(() => readPortalScene(o.page), frame =>
+            frame.player?.handle === before.entityHandle && frame.petals.length > 0,
+          'Orbiting petals are present before Abandon');
           const hoveredAt = await o.page.evaluate(() => performance.now());
           await o.page.mouse.move(210, 27);
           await until(() => o.page.evaluate(since =>
             window.__worldProbe.labelLastSeen['Abandon game'] >= since, hoveredAt),
           Boolean, 'active Abandon toolbar after title transition');
           await o.page.mouse.click(210, 27);
+          // The title and the old scene share the native iris while it closes.
+          // Check the original flower pixels as well as the projected handle.
+          const closing = await until(() => readPortalScene(o.page),
+            frame => frame.iris < 0.85, 'Abandon started closing the native iris');
+          assert.ok(closing.iris > 0 && closing.flowerPixels > 100,
+            'Abandon must keep the flower visible inside the shrinking circle');
+          assert.equal(closing.player?.handle, before.entityHandle);
+          const fading = await until(() => readPortalScene(o.page),
+            frame => frame.player?.health === 0 && (frame.player.renderFlags & 1),
+            'Abandon triggers the native crossed eyes and disappearance inside the iris');
+          assert.equal(fading.player.handle, before.entityHandle);
+          assert.ok(fading.iris > 0, 'The flower must fade before the iris closes');
+          // Ready also draws the death labels under a clip, so fillText alone
+          // cannot distinguish it from a followed corpse in a live game.
+          const title = await readWorld(o.page);
+          assert.equal(title.viewFlags, 4, 'The fade must already be in the Ready view');
+          assert.equal(title.followedEntity, 0, 'Abandon must not follow a dead player');
+          assert.ok(fading.petals.some(petal => closing.petals.some(previous =>
+            petal.handle === previous.handle && Math.hypot(petal.x - previous.x, petal.y - previous.y) > 1)),
+          'The original petals must keep orbiting until the flower fades');
           const world = await waitWorld(o.page,
             w => w.viewFlags === 4 && !w.followedEntity && !w.transform,
             'Abandon returned to the original Ready page');
@@ -798,7 +823,7 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
           assert.equal(player.angle, 0);
           await waitVisibleWorld(o.page);
           await stop(o);
-          return { before, world, left, next };
+          return { before, closing, fading, world, left, next };
         };
         const first = await abandon();
         const second = await abandon();
@@ -984,7 +1009,33 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
         await capture(o,'combat-death-dead');
         await o.page.mouse.move(640,450);
         await o.page.waitForTimeout(3100);
-        const returnedHome = async (button) => {
+        const readCard = () => o.page.evaluate(({ iris, deathCardState, deathCardProgress }) => ({
+          iris: Module.HEAPF32[iris >>> 2],
+          state: Module.HEAPU32[deathCardState >>> 2] | 0,
+          progress: Module.HEAPF32[deathCardProgress >>> 2],
+        }), runtimeLayout.globals);
+        const returnedHome = async (button, handle) => {
+          // A camera swap can expose the corpse with no exit animation.
+          // Check f2240 while the iris is still closing, before testing pixels.
+          const retreat = await until(readCard, f => f.iris < 0.95,
+            `${button} started closing the iris`);
+          assert.equal(retreat.state, -1, `${button} must start Continue's card transition`);
+          assert.ok(retreat.progress > 0 && retreat.progress < 0.95,
+            `${button} must move the card instead of dropping it in one frame`);
+          // The death card retreats while the smaller, already dead flower
+          // stays on the map. A live Abandon would be fading out by now.
+          const closing = await until(() => readPortalScene(o.page),
+            frame => frame.iris < 0.48, `${button} closed the original iris over the corpse`);
+          // In this empty 1280x900 fixture the unobstructed flower has ~1330
+          // yellow pixels. A lingering death card obscures the small flower.
+          assert.ok(closing.iris > 0 && closing.flowerPixels > 800 && closing.flowerPixels < 1900,
+            `${button} must expose the small corpse inside the iris (${closing.flowerPixels} pixels)`);
+          assert.equal(closing.player?.handle, handle);
+          assert.equal(closing.player.health, 0);
+          assert.equal(closing.player.renderFlags & 1, 0, 'The corpse must not fade a second time');
+          const departed = await session(o.group);
+          assert.equal(departed.playing, false);
+          assert.equal(departed.life, 0);
           await waitWorld(o.page, w => w.viewFlags === 4 && !w.followedEntity && !w.transform,
             `${button} returned to the original Ready page`);
           await until(() => liveScene(o), s => s.now - s.labels.Ready < 500,
@@ -992,11 +1043,12 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
           const left = await session(o.group);
           assert.equal(left.playing, false);
           assert.equal(left.life, 0);
-          return left;
+          return { left, closing, retreat };
         };
         // The frozen Continue hit target is at (640,525) in the 1280x900 canvas.
         await o.page.mouse.click(640,525,{delay:80});
-        const left = await returnedHome('Continue');
+        const { left, closing: continuedIris, retreat: continuedCard } =
+          await returnedHome('Continue', before.entityHandle);
         await capture(o,'combat-death-home');
         await ready(o, before.entityHandle + 32768);
         const reentered = await session(o.group);
@@ -1004,15 +1056,19 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
         await waitVisibleWorld(o.page);
         await post('kill');
         const unknownDeath = await deathScreen(/^A mysterious entity$/i);
+        await until(readCard, f => f.iris > 0.99 && f.state === 0 && f.progress > 0.95,
+          'The death card reopened for the second life');
         // The first kill adds the Gallery button and moves Abandon one slot right.
         await o.page.mouse.move(394,27);
         await until(() => liveScene(o), s => s.now - s.labels['Abandon game'] < 500,
           'Abandon toolbar while dead after unlocking the Gallery');
         await o.page.mouse.click(394,27,{delay:80});
-        const abandoned = await returnedHome('Abandon');
+        const { left: abandoned, closing: abandonedIris, retreat: abandonedCard } =
+          await returnedHome('Abandon', reentered.entityHandle);
         assert.equal(navigations,0,'Leaving a run reloaded the document');
         const decoded = await decodeObservedFrames(o.page);
-        await save('combat-death',{before,killed,dead,afterDead,rockDeath,left,reentered,unknownDeath,abandoned,navigations,decoded,native:await state()});
+        await save('combat-death',{before,killed,dead,afterDead,rockDeath,continuedIris,left,reentered,
+          unknownDeath,abandonedIris,abandoned,continuedCard,abandonedCard,navigations,decoded,native:await state()});
       } finally { await o.context.close(); }
     },
     async 'drop-flight'() {

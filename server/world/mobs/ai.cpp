@@ -69,6 +69,14 @@ void WorldInstance::update_mecha_cogwheels(core::EntityId entity, EntityProfile&
   }
 }
 
+void WorldInstance::retain_mob_view(core::EntityId entity, double seconds) {
+  // An iris can outlive its observer. Keep the existing mob on its normal
+  // update cadence without retaining the flower as a combat target.
+  if (auto* brain = mob_brains_.find(entity)) {
+    brain->full_rate_until = std::max(brain->full_rate_until, elapsed_ + seconds);
+  }
+}
+
 bool WorldInstance::MobTargets::lod_due(core::Vec2 position, std::uint32_t slot,
                                        std::uint64_t tick) const {
   // Matching low three bits runs every tier. Otherwise matching parity
@@ -198,7 +206,7 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
                            (mob.mob == Mob::sandstorm && mob.rarity >= Rarity::super &&
                             !mob.owner.valid()) ||
                            mob.status.undead(elapsed_) || mob.mob == Mob::beetle_pharaoh;
-    if (!full_rate && !due(*body)) {
+    if (!full_rate && elapsed_ > brain.full_rate_until && !due(*body)) {
       brain.lod_pending_dt += dt;
       continue;
     }

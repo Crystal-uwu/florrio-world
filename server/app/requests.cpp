@@ -280,6 +280,12 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
           feedback.reject("rift-match-unavailable");
           return;
         }
+        if (state_->abandon_view) {
+          // An early Ready replaces the retained view directly. The next
+          // baseline carries the old deletions before the new spawn records.
+          state_->abandon_view.reset();
+          state_->start_page_pending = state_->start_page_map_pending || state_->transfer_pending;
+        }
         // The native Ready button queues its request with a single 1.
         // Entering the world is the authoritative session transition; it
         // is never inferred from a client-side gate or written into the
@@ -295,21 +301,30 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
       }
       break;
     case client_command::continue_after_death:
-      if (state_->playing && state_->life.valid()) {
-        // Continue precedes the shared leave-run request.
-        if (auto* world = state_->world; world != nullptr) {
-          const auto* player = world->players().find_life(state_->life);
-          if (player != nullptr && player->phase == sim::PlayerPhase::dead) {
-            leave_world();
-          }
+    case client_command::leave_run: {
+      if (!state_->playing) break;
+      const auto* player = state_->world ? state_->world->players().find_life(state_->life) : nullptr;
+      // Continue precedes the shared leave-run request and only applies to a dead life.
+      if (request.command == client_command::continue_after_death &&
+          (!player || player->phase != sim::PlayerPhase::dead)) break;
+      if (player && !state_->transfer_pending) {
+        // Continue and Abandon both close the iris over an existing corpse.
+        // Rift needs its final Ready acknowledgement for match shutdown.
+        const bool leaving_dead = player->phase == sim::PlayerPhase::dead && !state_->rift;
+        if (state_->world_baseline && (player->phase == sim::PlayerPhase::alive || leaving_dead)) {
+          begin_abandon_view(*state_, leaving_dead);
+        }
+        if (!state_->rift && sessions_.router_ && sessions_.router_->remember_ready_map(state_->account)) {
+          state_->world_progress_pending = true;
+          persist_world_progress();
+          // The native background reads the profile selector, not the region.
+          // Revisiting a known map does not advance the profile version.
+          feedback.profile_changed = true;
         }
       }
+      leave_world();
       break;
-    case client_command::leave_run:
-      if (state_->playing) {
-        leave_world();
-      }
-      break;
+    }
     case client_command::select_map: {
       const auto error = select_start_map(wire::Reader(request.payload).varuint());
       if (!error.empty()) {

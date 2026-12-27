@@ -117,6 +117,80 @@ void append_pyramid_map_command(LogicalSession& state, std::vector<Bytes>& comma
   }
 }
 
+static void append_orbit(std::vector<Bytes>& records,
+                         const std::vector<LogicalSession::TransferPetal>& petals,
+                         core::Vec2 center, double angle) {
+  for (const auto& petal : petals) {
+    const auto point = center + core::rotate(petal.offset, angle);
+    const auto turns = static_cast<double>(petal.angle) / 65536 + angle / (2 * std::numbers::pi);
+    const auto facing = static_cast<std::uint16_t>(std::floor((turns - std::floor(turns)) * 65536));
+    records.push_back(wire::position_delta({petal.handle, static_cast<float>(point.x),
+                                            static_cast<float>(point.y),
+                                            static_cast<float>(petal.radius), facing, "", 0}));
+  }
+}
+
+void begin_abandon_view(LogicalSession& state, bool leaving_dead) {
+  const auto flower = state.last_entities.find(state.body);
+  if (flower == state.last_entities.end()) return;
+  auto& view = state.abandon_view.emplace();
+  view.started = std::chrono::steady_clock::now();
+  // Continue and dead Abandon keep following the original corpse. Only a
+  // living flower needs a disappearance effect during the iris.
+  if (!leaving_dead && flower->second.health > 0) view.flower = state.entity_handle;
+  view.center = flower->second.position;
+  view.orbit_speed = flower->second.orbit_speed;
+  for (const auto& [id, handle] : state.wire_handles) {
+    const auto it = state.last_entities.find(id);
+    if (it == state.last_entities.end() || state.retiring_entities.contains(id)) continue;
+    const auto& entity = it->second;
+    if (entity.kind == world::EntityKind::mob) {
+      view.mobs.emplace_back(id, handle);
+      state.world->retain_mob_view(id, LogicalSession::AbandonView::duration);
+    } else if (view.flower && entity.kind == world::EntityKind::petal &&
+               entity.owner_life == state.life) {
+      view.petals.push_back({handle, entity.position - view.center, entity.radius, wire_angle(entity)});
+    }
+  }
+}
+
+std::vector<Bytes> abandon_view_records(LogicalSession& state, double seconds) {
+  auto& view = *state.abandon_view;
+  std::vector<Bytes> records;
+  const auto fade = [&](std::uint32_t handle) {
+    records.push_back(wire::health_delta(handle, 0, 1));
+    records.push_back(wire::entity_render_flags_delta(handle, 1));
+  };
+  // Read only the existing visible mob generations. Do not acquire a new
+  // target, consume events or discover any entities after leaving the world.
+  const auto world = published_world(state);
+  for (auto& [id, handle] : view.mobs) {
+    if (!handle) continue;
+    const auto entity = world.view(id);
+    if (!entity || !entity->alive) {
+      fade(handle);
+      handle = 0;
+      continue;
+    }
+    records.push_back(wire::position_delta({handle, static_cast<float>(entity->position.x),
+        static_cast<float>(entity->position.y), static_cast<float>(entity->radius),
+        wire_angle(*entity), "", 0}));
+  }
+  if (view.flower) {
+    append_orbit(records, view.petals, view.center, view.orbit_speed * seconds);
+    // Match the observed circle size at the start of the fade on this client.
+    if (seconds >= 0.25) {
+      // The local renderer supplies the crossed eyes and the disappearance.
+      // No kill, defeat notification or combat reward is generated.
+      fade(view.flower);
+      records.push_back(wire::view_delta(view_handle, 0, ready_view_flags, state.view_zoom));
+      for (const auto& petal : view.petals) fade(petal.handle);
+      view.flower = 0;
+    }
+  }
+  return records;
+}
+
 void append_transfer_motion(LogicalSession& state, double seconds, std::vector<Bytes>& records) {
   auto position = state.transfer_source_position;
   if (state.transfer_source_portal && seconds > 0) {
@@ -131,15 +205,7 @@ void append_transfer_motion(LogicalSession& state, double seconds, std::vector<B
   records.push_back(wire::position_delta(
       {state.transfer_source_handle, static_cast<float>(position.x), static_cast<float>(position.y),
        static_cast<float>(state.transfer_source_radius), 0, "", 0}));
-  for (const auto& petal : state.transfer_source_petals) {
-    const auto angle = state.transfer_petal_speed * seconds;
-    const auto point = position + core::rotate(petal.offset, angle);
-    const auto turns = static_cast<double>(petal.angle) / 65536 + angle / (2 * std::numbers::pi);
-    const auto facing = static_cast<std::uint16_t>(std::floor((turns - std::floor(turns)) * 65536));
-    records.push_back(wire::position_delta({petal.handle, static_cast<float>(point.x),
-                                            static_cast<float>(point.y),
-                                            static_cast<float>(petal.radius), facing, "", 0}));
-  }
+  append_orbit(records, state.transfer_source_petals, position, state.transfer_petal_speed * seconds);
   state.entity_x = static_cast<float>(position.x);
   state.entity_y = static_cast<float>(position.y);
   records.push_back(wire::camera_delta(view_handle, state.entity_x, state.entity_y));

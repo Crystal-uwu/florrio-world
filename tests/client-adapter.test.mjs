@@ -57,6 +57,29 @@ test('local frames suppress the Passkey reminder after account resets and heap g
   assert.equal(calls, 2);
 });
 
+test('dead Abandon retires only an open death card through the native Continue state', () => {
+  const memory = new ArrayBuffer(6300000);
+  const runtime = { HEAPU8: new Uint8Array(memory), HEAPU32: new Uint32Array(memory) };
+  const { window } = environment(undefined, runtime);
+  const state = runtimeLayout.globals.deathCardState >>> 2;
+  const exiting = 6243802, wasDead = 6243732, hasCard = 5471396;
+  const check = (exit, dead, card, from, to) => {
+    runtime.HEAPU8[exiting] = exit;
+    runtime.HEAPU8[wasDead] = dead;
+    runtime.HEAPU8[hasCard] = card;
+    runtime.HEAPU32[state] = from;
+    runtime.preMainLoop();
+    assert.equal(runtime.HEAPU32[state] | 0, to);
+  };
+  check(1, 1, 1, 0, 0); // Unknown build.
+  window.versionHash = buildHash;
+  check(0, 1, 1, 0, 0); // Still looking at the death card.
+  check(1, 0, 1, 0, 0); // Live exit.
+  check(1, 1, 0, 0, 0); // No card.
+  for (const other of [-1, 1, 2, 3]) check(1, 1, 1, other, other);
+  check(1, 1, 1, 0, -1);
+});
+
 test('only the frozen JS can produce an auditable network adaptation', () => {
   const { source, audit } = adaptClient();
   assert.equal(audit.changes.length, 3);

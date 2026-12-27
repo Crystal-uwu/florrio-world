@@ -552,6 +552,21 @@ const run = async () => {
   if (!loadoutsOnly) {
   // Visit Desert through the existing isolated transfer fixture, then use only
   // the original homepage map buttons to select the two visited main maps.
+  // The region can already be Desert while the title still draws Garden.
+  // Sample away from the buttons and tolerate drifting petals and textures.
+  const waitBackground = map => until(() => page.evaluate(() => {
+    const pixels = Module.canvas.getContext('2d').getImageData(100, 160, 128, 128).data;
+    let grass = 0, sand = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+      if (g > 110 && g - r > 65 && g - b > 35) ++grass;
+      if (r > 170 && g > 150 && r > g && g - b > 15) ++sand;
+    }
+    const half = (pixels.length / 4) / 2;
+    if (grass > half) return 'Garden';
+    if (sand > half) return 'Desert';
+    return null;
+  }), value => value === map, `native Ready background for ${map}`);
   const current = (await sessions()).find(session => session.playing);
   assert.ok(current);
   await post(`world/test/transfer?group=${current.group}&map=desert&operation=world-features-desert`);
@@ -570,7 +585,14 @@ const run = async () => {
   await until(mapLabels, labels => labels.some(label => label.text === 'Garden') &&
     labels.some(label => label.text === 'Desert'), 'two visited native homepage buttons');
   assert.deepEqual((await mapLabels()).map(label => label.text).sort(), ['Desert', 'Garden']);
+  await waitBackground('Desert');
   await page.screenshot({ path: path.join(output, 'homepage-desert.png') });
+  // No map button has been clicked since leaving Garden through a portal.
+  await page.reload();
+  await login();
+  await until(() => readWorld(page), value => value.mapType === 2 && value.viewFlags === 4,
+    'returning to Ready after a portal remembers Desert through reload');
+  await waitBackground('Desert');
   await clickLabel('Garden');
   await until(() => readWorld(page), value => value.mapType === 1 && value.viewFlags === 4 && !value.followedEntity,
     'Garden button changes native homepage map');
@@ -578,11 +600,13 @@ const run = async () => {
     'Garden selection changes authoritative homepage map');
   samples.push({ phase: 'homepage-garden-selected', visitedMaps: (await hud()).visitedMaps,
     labels: (await mapLabels()).map(label => label.text).sort() });
+  await waitBackground('Garden');
   await page.screenshot({ path: path.join(output, 'homepage-garden.png') });
   await page.reload();
   await login();
   await until(() => readWorld(page), value => value.mapType === 1 && value.viewFlags === 4,
     'homepage selection survives reload');
+  await waitBackground('Garden');
   await until(mapLabels, labels => labels.some(label => label.text === 'Garden') &&
     labels.some(label => label.text === 'Desert'), 'restored visited map buttons');
   assert.deepEqual((await mapLabels()).map(label => label.text).sort(), ['Desert', 'Garden']);
@@ -591,7 +615,14 @@ const run = async () => {
     'Desert button returns to the visited main map');
   samples.push({ phase: 'homepage-desert-restored', visitedMaps: (await hud()).visitedMaps,
     labels: (await mapLabels()).map(label => label.text).sort() });
+  await waitBackground('Desert');
   await page.screenshot({ path: path.join(output, 'homepage-restored.png') });
+  // Reload a non-default choice so falling back to Garden cannot pass.
+  await page.reload();
+  await login();
+  await until(() => readWorld(page), value => value.mapType === 2 && value.viewFlags === 4,
+    'explicit Desert selection survives reload');
+  await waitBackground('Desert');
   }
   assert.deepEqual(observed.errors, []);
   assert.deepEqual(await page.evaluate(() => window.__worldProbe.events

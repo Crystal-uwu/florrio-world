@@ -41,6 +41,9 @@ export const runtimeLayout = Object.freeze({
     nativeWebPathReady: 5442712,
     transition: 5455692,
     iris: 6241080,
+    // f2240 keeps the death card separate from f1925's closing iris.
+    deathCardState: 5471220,
+    deathCardProgress: 5471408,
     totalExperience: 5650808,
     displayedLevel: 5662388,
     experienceRemainder: 5662392,

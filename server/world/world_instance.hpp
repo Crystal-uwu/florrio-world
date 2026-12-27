@@ -232,6 +232,7 @@ class WorldInstance {
   [[nodiscard]] const std::vector<DroppedItem>& drops() const { return drops_; }
   [[nodiscard]] std::uint64_t event_cursor() const { return event_sequence_; }
   [[nodiscard]] double elapsed() const { return elapsed_; }
+  void retain_mob_view(core::EntityId entity, double seconds);
   void set_wall_clock(const core::WallClock* clock) { wall_clock_ = clock; }
   [[nodiscard]] std::optional<std::int64_t> hel_daily_sacrifice_spawn_at() const {
     return hel_sacrifice_day_ ? std::optional(hel_sacrifice_spawn_at_) : std::nullopt;

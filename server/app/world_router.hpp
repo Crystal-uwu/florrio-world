@@ -87,6 +87,7 @@ class WorldRouter {
   [[nodiscard]] world::WorldInstance* exterior_world(world::WorldInstance* instance) const;
   [[nodiscard]] std::string persistent_map(core::AccountId account) const;
   [[nodiscard]] std::string selected_map(core::AccountId account) const;
+  bool remember_ready_map(core::AccountId account);
   [[nodiscard]] const auto& worlds() const { return worlds_; }
   [[nodiscard]] const auto& maps() const { return maps_; }
   [[nodiscard]] const auto& operations() const { return operations_; }

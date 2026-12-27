@@ -263,6 +263,7 @@ struct MobBrain {
   // Level-of-detail scheduling: skipped interval accumulates here and is
   // integrated on the next AI pass so movement stays equivalent.
   double lod_pending_dt{};
+  double full_rate_until{};
   core::Vec2 sampled_target_position;
   double target_sample_time{};
   double special_started{};

@@ -579,6 +579,11 @@ void staggered_mob_updates() {
     world.bodies().find(id)->position.x -= 22000;
   }
   check_stride(8);
+  // A closing iris needs smooth movement even after the last viewer leaves.
+  // It must not permanently disable the normal offscreen update schedule.
+  for (const auto id : diggers) world.retain_mob_view(id, 0.425);
+  check_stride(1);
+  check_stride(8);
 }
 
 void summons_ignore_world_structures() {

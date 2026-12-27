@@ -29,13 +29,13 @@ Target Dummy 是 map-only 类型，原客户端 kind=57，独立于正常 mob ID
 
 ## 检查点与生命
 
-进度为 `map_id/checkpoint_id/tier/last_touched/death_count/eligible/selected_map`。SQLite 的 `world_progress.map_id` 保存最后到过的主图（Garden、Desert、Ocean、Jungle 或 Hel），`selected_map` 独立保存最后一次在客户端主页明确选择的主图；传送门不覆盖该选择。副图检查点仍记录自己的所属地图，更新不改变经济版本。触碰后先提交持久层，再推进内存进度；提交失败保留前一检查点并记录 `checkpoint-pending`。重复停留不重复写入；同级不同点替换、低级不覆盖高级是明确的本地策略。没有证据支持的“两次复活”未写死，当前不限制次数。
+进度为 `map_id/checkpoint_id/tier/last_touched/death_count/eligible/selected_map`。SQLite 的 `world_progress.map_id` 保存最后到过的主图（Garden、Desert、Ocean、Jungle 或 Hel），`selected_map` 保存 Ready 页选中的主图。点击地图按钮会更新选择。传送门本身不覆盖选择，主动退出回到 Ready 时才保存最近到达的主图。副图检查点仍记录自己的所属地图，更新不改变经济版本。触碰后先提交持久层，再推进内存进度。提交失败保留前一检查点并记录 `checkpoint-pending`。重复停留不重复写入；同级不同点替换、低级不覆盖高级是明确的本地策略。没有证据支持的“两次复活”未写死，当前不限制次数。
 
 普通死亡保留尸体供原死亡界面消费，清理所属花瓣/弹体和控制输入。原 Continue 请求 `continue_after_death` 及随后 `leave_run` 回到 Ready；再次 Ready 分配新 LifeId/EntityId。复活优先在当前地图、仍存在且 eligible 的检查点真实形状内找无碰撞/无玩家重叠位置；失效、异图或被阻塞时回安全出生候选；全部耗尽则保留可重试状态。新生命和跨图目标的输入都需新投影回执，旧回执和延迟输入不能控制新生命。
 
 Ready 的 join 在下一个模拟步骤处理；此前的投影或物理重连不取消该请求。若处理后没有成功加入的生命，会话清除待出生和输入状态，通过原生 start-page view 回到 Ready，腾出出生位置后可直接再次 Ready，无需先 Abandon。
 
-同一 document 的 Abandon 和死亡保留各图最高级检查点；普通副图再次 Ready 使用本次实际入口。Termite Mound 内点击 Continue/Abandon 则退出到外部主图，按该图既有检查点或出生点规则再次进入。短暂物理断线只重绑原身体，保留生命、位置、地图和检查点。刷新或关闭浏览器后的新 document 清除此前检查点及副图入口，主页显示最后明确选择的主图，Ready 后从该图出生点开始，不信任 URL/hash。Ready 补发实际地图资源到原生 region，避免继续使用 Garden 背景。跨图携带检查点原所属地图，返回已到过的地图时保留该图已有的更高级检查点。普通世界启动种子与战斗临时状态不写入档案。
+同一 document 的 Abandon 和死亡保留各图最高级检查点。普通副图再次 Ready 使用本次实际入口。Termite Mound 内点击 Continue/Abandon 则退出到外部主图，按该图既有检查点或出生点规则再次进入。短暂物理断线只重绑原身体，保留生命、位置、地图和检查点。刷新或关闭浏览器后的新 document 清除此前检查点及副图入口，主页恢复上次 Ready 页的主图，Ready 后从该图出生点开始，不信任 URL/hash。Ready 补发实际地图资源到原生 region，避免继续使用 Garden 背景。跨图携带检查点原所属地图，返回已到过的地图时保留该图已有的更高级检查点。普通世界启动种子与战斗临时状态不写入档案。
 
 Yggdrasil 装填完成后通过现有花瓣管线寻找同图可复活尸体，贴住后才开始激活计时；吸附后主人离开搜索范围仍可完成。花瓣消耗后创建新生命、满血并清理旧身体，默认保护5秒；普通救援请求距离250、寻找半径220、复活安全落点半径128为本地参数。`unrevivable_duration` 使用目录值，不产生拾取或经济奖励。携带 Yggdrasil 不取消自身死亡；Hel 不走普通救援。Bandage 到期死亡后禁止复活30秒；Bandage 剩余时间和禁止复活倒计时随跨图快照传递，按目标世界时钟继续，自动重连保留，Continue/Abandon 离局或新 document 清除。触发 Bandage 后锁定对应槽位，退还槽位天赋最多缩至该位置，死亡后结算剩余缩槽；Disable 仍保留已触发的效果和脸部绷带。原生图标、锁定和效果见 [Pyramid](recording/pyramid-revival.md)。
 

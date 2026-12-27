@@ -836,6 +836,55 @@ void ready_resume_before_simulation() {
           "Resume must retain one authoritative life");
 }
 
+void live_abandon_view() {
+  florr::store::Guests guests(":memory:");
+  auto world = florr::test::empty_world();
+  app::Sessions sessions(guests, &world);
+  Client client(sessions);
+  client.identify();
+  client.send(requests({{1, client_command::ready, {1}}}));
+  advance(world, client);
+  const auto handle = client.entities.at(32770).follow;
+  const auto life = sole_player(world).life;
+  require(handle && client.entities.at(handle).player, "Ready must follow a live flower");
+
+  client.send(requests({{2, client_command::leave_run, {}}}));
+  advance(world, client);
+  require(client.request_ack == 2 && !client.diagnostic().at("playing").as_bool() &&
+              world.players().live_count() == 0 && world.visible_entities().empty(),
+          "The iris must not delay the leave request or keep a body in combat");
+  require(client.entities.at(32770).follow == handle && client.entities.at(handle).player,
+          "The native iris lost its followed flower before closing");
+
+  client.send(requests({{3, client_command::ready, {1}}}));
+  advance(world, client);
+  const auto next = client.entities.at(32770).follow;
+  require(next && next != handle && client.entities.at(next).player &&
+              !client.entities.contains(handle) && sole_player(world).life != life &&
+              world.players().live_count() == 1,
+          "An early Ready must replace the retained view with a single new life");
+
+  const auto center = world.bodies().find(sole_player(world).body)->position;
+  const auto bee = world.spawn_mob(w::Mob::bee, center + core::Vec2{260, 0}, 20, 100);
+  advance(world, client);
+  const auto visible = std::ranges::find_if(client.entities, [](const auto& entry) {
+    return entry.second.mob_type == w::client_mob(w::Mob::bee);
+  });
+  require(visible != client.entities.end(), "The bee must be visible before leaving");
+  const auto bee_handle = visible->first;
+  const auto previous_x = visible->second.x;
+  client.send(requests({{4, client_command::leave_run, {}}}));
+  world.step(.05);
+  world.bodies().find(bee)->position.x = previous_x + 32;
+  world.spawn_mob(w::Mob::rock, center + core::Vec2{-300, 0}, 30, 100);
+  client.publish();
+  require(world.players().live_count() == 0 && client.entities.at(bee_handle).x == previous_x + 32,
+          "The closing iris must keep tracking the bee after the player leaves combat");
+  require(std::ranges::none_of(client.entities, [](const auto& entry) {
+            return entry.second.mob_type == w::client_mob(w::Mob::rock);
+          }), "An abandoned view must not discover newly spawned mobs");
+}
+
 void pooled_world_replay() {
   florr::store::Guests guests(":memory:");
   auto world = florr::test::empty_world();
@@ -993,21 +1042,25 @@ void ready_input_death_continue(w::WorldInstance& world, Client& client) {
   advance(world, client);
   require(client.request_ack == 4 && !client.diagnostic().at("playing").as_bool() &&
               sole_player(world).phase == sim::PlayerPhase::departed && !world.bodies().find(entity),
-          "Continue did not immediately leave the dead life and return to Ready");
+          "Continue did not immediately retire the dead life");
   require(client.diagnostic().at("entityHandle").as_integer() == handle + 32768 &&
-              std::find(client.deleted.begin(), client.deleted.end(), static_cast<std::uint32_t>(handle)) !=
-                  client.deleted.end(),
-          "Continue did not delete the dead wire generation");
+              client.entities.at(32770).follow == handle && client.entities.at(handle).health == 0 &&
+              !(client.entities.at(handle).style_flags & 1),
+          "Continue must keep the existing corpse inside the iris without a second death fade");
   client.send(requests({{5, client_command::leave_run, {}}}));
   advance(world, client);
   require(client.request_ack == 5 && world.players().live_count() == 0 &&
-              client.diagnostic().at("entityHandle").as_integer() == handle + 32768,
+              client.diagnostic().at("entityHandle").as_integer() == handle + 32768 &&
+              client.entities.at(32770).follow == handle,
           "Continue's follow-up exit request changed the departed life");
 
   client.send(requests({{6, client_command::ready, {1}}}));
   advance(world, client);
   const auto reborn = sole_player(world).body;
   const auto new_life = sole_player(world).life;
+  require(!client.entities.contains(handle) &&
+              std::ranges::find(client.deleted, handle) != client.deleted.end(),
+          "An early Ready after Continue did not remove the corpse");
   require(sole_player(world).phase == sim::PlayerPhase::alive && new_life != life &&
               reborn != entity && world.profile(reborn)->health == world.profile(reborn)->max_health &&
               client.diagnostic().at("entityHandle").as_integer() == handle + 32768,
@@ -3145,9 +3198,10 @@ void abandon_and_reenter(const std::filesystem::path& path) {
               sole_player(world).phase == sim::PlayerPhase::departed && !world.bodies().find(body) &&
               world.players().live_count() == 0,
           "Abandon did not retire the controlled life after periodic telemetry");
-  require(std::find(client.deleted.begin(), client.deleted.end(), handle) != client.deleted.end() &&
-              world.visible_entities().empty(),
-          "Abandon retained its player or owned petals");
+  const auto& corpse = client.entities.at(handle);
+  require(client.entities.at(32770).follow == handle && corpse.health == 0 &&
+              !(corpse.style_flags & 1) && world.visible_entities().empty(),
+          "Dead Abandon must follow the same corpse as Continue without keeping it in combat");
   client.session.disconnect();
   Client resumed(sessions);
   resumed.send(wire::Writer{}.u8(transport::resume_hello).cstring(token).bytes);
@@ -5324,6 +5378,7 @@ int main(int argc, char** argv) {
     rejected_ready_can_retry(temporary.path / "rejected-ready.sqlite", false);
     rejected_ready_can_retry(temporary.path / "rejected-ready-routed.sqlite", true);
     ready_resume_before_simulation();
+    live_abandon_view();
     pooled_world_replay();
     crowded_map_publish(temporary.path / "crowded.sqlite");
     player_face_visibility(temporary.path / "faces.sqlite");

@@ -222,6 +222,16 @@ struct LogicalSession {
     std::uint16_t angle{};
   };
   std::vector<TransferPetal> transfer_source_petals;
+  struct AbandonView {
+    static constexpr double duration = 1.0;
+    std::chrono::steady_clock::time_point started;
+    std::uint32_t flower{};
+    core::Vec2 center;
+    double orbit_speed{};
+    std::vector<TransferPetal> petals;
+    std::vector<std::pair<core::EntityId, std::uint32_t>> mobs;
+  };
+  std::optional<AbandonView> abandon_view;
   enum class TransferAnimation { none, queued, spinning, retiring, departing };
   TransferAnimation transfer_animation{};
   std::chrono::steady_clock::time_point transfer_animation_started;
