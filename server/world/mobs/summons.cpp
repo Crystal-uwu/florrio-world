@@ -34,7 +34,8 @@ void WorldInstance::mob_summon(core::EntityId entity, EntityProfile& mob, MobBra
     return;
   }
   const auto spawn_child = [&](Mob kind, Rarity rarity, int ordinal, int count) {
-    if (store_.size() >= maximum_entities) {
+    if (store_.size() >= maximum_entities ||
+        (!mob.owner.valid() && !population_budget_.allow_summon(store_.size(), drops_.size()))) {
       return core::EntityId{};
     }
     const double angle = mob.mob == Mob::beetle_pharaoh || mob.mob == Mob::bush

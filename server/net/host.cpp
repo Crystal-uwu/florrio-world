@@ -162,6 +162,11 @@ struct Host {
     combat_rules.projectile_lifetime =
         startup.rules.numeric_parameter("combat.projectile_lifetime");
     combat_rules.respawn_protection = startup.rules.numeric_parameter("combat.respawn_protection");
+    if (const auto* limits = std::getenv("WORLD_SIMULATION_LIMITS")) {
+      router.set_simulation_limits(florr::app::SimulationLimits::parse(limits));
+    } else if (this->origin.starts_with("https://")) {
+      router.set_simulation_limits({});
+    }
     router.load_maps(startup.world_index_path);
     account_store = guests.open_account_store();
     guests.enable_nonblocking_writes();
@@ -1017,6 +1022,7 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
             phases.snapshot_release = host.snapshot_release_timings.summarize(publish, now);
             phases.callback_wait = host.callback_wait_timings.summarize(step, now);
             phases.boundary_wait = host.boundary_wait_timings.summarize(step, now);
+            if (host.router.simulation_limited()) phases.simulation = host.router.simulation_usage();
             phases.snapshot_worlds = host.sessions.snapshot_storage.worlds;
             phases.snapshot_entities = host.sessions.snapshot_storage.entities;
             phases.snapshot_bytes = host.sessions.snapshot_storage.bytes;

@@ -36,6 +36,61 @@ w::GardenMap fixture(std::string_view biome, std::string_view mobs, int difficul
   return w::GardenMap::load_from_text(text.str());
 }
 
+void population_limits(const std::shared_ptr<const w::WorldCatalog>& catalog) {
+  w::WorldInstance normal(core::WorldInstanceId(1), fixture("garden", "rock"), 17, catalog);
+  w::WorldInstance limited(core::WorldInstanceId(1), fixture("garden", "rock"), 17, catalog);
+  limited.set_population_limits({}, false);
+  normal.step(.05);
+  limited.step(.05);
+  const auto before = normal.visible_entities();
+  const auto after = limited.visible_entities();
+  check(before.size() == after.size() && before.size() == 32, "normal refill unchanged");
+  for (std::size_t i = 0; i < before.size(); ++i) {
+    check(before[i].id == after[i].id && before[i].mob == after[i].mob &&
+              (before[i].position - after[i].position).squared_length() == 0,
+          "budgets must preserve the normal placement stream");
+  }
+
+  w::WorldInstance world(core::WorldInstanceId(2), fixture("garden", "rock"), 1, catalog);
+  w::PopulationLimits limits;
+  limits.placement_attempts = 2;
+  limits.map_entities = 4;
+  limits.map_drops = 1;
+  world.set_population_limits(limits, false);
+  world.step(.05);
+  check(world.spawn_area_status().front().attempted_positions == 2 &&
+            world.population_budget().deferred_refills == 1,
+        "limit the actual number of placement probes");
+  for (int i = 0; i < 5; ++i) world.step(.05);
+  const auto status = world.spawn_area_status().front();
+  check(status.population == 4 && status.blocked_attempts == 0,
+        "deferred work resumes next step without a failed-placement cooldown");
+  check(world.spawn_mobs_at(w::Mob::rock, w::Rarity::common, {7000, 7000}, 2).empty() &&
+            world.population_budget().refused_admin == 1, "admin growth respects map limit");
+  const auto old = world.visible_entities();
+  const auto drop = world.spawn_drop(w::Petal::soil, w::Rarity::rare, {500, 500});
+  for (const auto& body : old) world.erase_entity(body.id);
+  world.step(.05);
+  check(world.profile(drop) && world.drops().size() == 1 &&
+            world.spawn_area_status().front().population == 0, "drop pressure preserves loot");
+  world.erase_entity(drop);
+  world.set_population_limits(limits, true);
+  world.step(.05);
+  check(world.spawn_area_status().front().population == 0, "server-wide backpressure");
+  world.set_population_limits(limits, false);
+  world.step(.05);
+  check(world.spawn_area_status().front().population > 0, "reopen after pressure clears");
+
+  w::PopulationBudget budget;
+  budget.enabled = true;
+  budget.limits.wild_summons = 1;
+  check(budget.allow_summon(1, 0) && !budget.allow_summon(1, 0), "wild summon allowance");
+  budget.begin_step();
+  check(budget.allow_summon(1, 0) && budget.refused_summons == 1, "per-step summon refill");
+  check(w::population_pressure(true, 95, 100) && !w::population_pressure(true, 89, 100),
+        "population hysteresis");
+}
+
 void configurable_population(const std::shared_ptr<const w::WorldCatalog>& catalog) {
   w::WorldInstance world(core::WorldInstanceId(1), fixture("garden", "rock"), 1, catalog);
   world.step(.05);
@@ -396,6 +451,7 @@ int main() {
     sample_pool("desert", 35, catalog);
     balanced_supers(catalog);
     configurable_population(catalog);
+    population_limits(catalog);
     failed_spawn_retries(catalog);
     player_spawn_exclusion(catalog);
     w::WorldInstance unchanged(core::WorldInstanceId(1), fixture("fixture", "rock"), 1, catalog);

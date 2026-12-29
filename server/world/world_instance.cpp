@@ -96,6 +96,7 @@ void WorldInstance::rebuild_spawn_slots() {
     }
   }
   spawn_slots_.clear();
+  next_refill_area_ = 0;
   spawn_slots_.reserve(map_->spawn_areas().size() + extra_spawn_areas_.size());
   for (const auto& area : map_->spawn_areas()) {
     spawn_slots_.push_back({&area, area.extra_spawn_delay});
@@ -286,6 +287,7 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
     throw std::invalid_argument("World step requires a bounded positive interval and tick");
   }
   ++tick_;
+  population_budget_.begin_step();
   // Keep the normal history budget, but do not evict a burst before its
   // publication boundary. No work here on a quiet tick.
   while (events_.size() > maximum_event_log && tick_ - events_.front().tick >= publication_ticks_) {

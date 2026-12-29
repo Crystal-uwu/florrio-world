@@ -76,6 +76,7 @@ Bug 报告页面位于 **`/report-bug`**。所有人可查看报告，已登录�
 - [小队、公会与聊天](docs/social.md)：原生社交入口、聊天命令、保存与结算规则。
 - [账号注册与登录](docs/accounts.md)：注册、登录、重设密码与原有登录链接兼容。
 - [管理页面](docs/admin.md)：数据库管理员权限、用户存档及全局初始花瓣。
+- [模拟资源预算](docs/simulation-budgets.md)介绍全服与单图阈值、补怪限额和私人实例管理。
 - [编码规范](docs/conventions.md)：开发约定。
 - [录像分析工具](tools/recording/README.md)：录制数据与 WebSocket 分析。
 

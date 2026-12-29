@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/simulation_limits.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <deque>
@@ -55,6 +57,7 @@ struct PhaseSummary {
   TimingSummary profile_read, world_projection, delivery;
   TimingSummary publish_control, freeze, callback_wait, boundary_wait, snapshot_release;
   std::size_t snapshot_worlds{}, snapshot_entities{}, snapshot_bytes{}, boundary_queue_peak{};
+  std::optional<SimulationUsage> simulation{};
 };
 
 struct PipelineCycle {

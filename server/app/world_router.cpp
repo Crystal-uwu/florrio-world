@@ -554,6 +554,56 @@ world::WorldInstance* WorldRouter::admin_world(const std::string& map) {
   }
   return ensure_world(map);
 }
+void WorldRouter::set_simulation_limits(SimulationLimits limits) {
+  if (stepping_) throw std::logic_error("Cannot change simulation limits during a step");
+  simulation_limits_ = limits;
+  measure_population();
+}
+
+void WorldRouter::prepare_population(world::WorldInstance& instance) const {
+  if (simulation_limits_)
+    instance.set_population_limits(simulation_limits_->population, usage_.global_pressure);
+}
+
+void WorldRouter::measure_population() {
+  if (!simulation_limits_) return;
+  // Read O(1) counts once per map before dispatch, never enumerate bodies.
+  usage_.entities = usage_.drops = 0;
+  usage_.crystal_rooms = crystal_rooms_.size();
+  usage_.termite_mounds = termite_mounds_.size();
+  usage_.deferred_refills = usage_.refused_summons = usage_.refused_admin = 0;
+  for (const auto& [name, instance] : worlds_) {
+    (void)name;
+    usage_.entities += std::as_const(*instance).bodies().size();
+    usage_.drops += instance->drops().size();
+    const auto& budget = instance->population_budget();
+    usage_.deferred_refills += budget.deferred_refills;
+    usage_.refused_summons += budget.refused_summons;
+    usage_.refused_admin += budget.refused_admin;
+  }
+  usage_.global_pressure = world::population_pressure(
+      usage_.global_pressure, usage_.entities, simulation_limits_->total_entities);
+  for (const auto& [name, instance] : worlds_) {
+    (void)name;
+    prepare_population(*instance);
+  }
+}
+
+bool WorldRouter::admit_private_world(bool crystal_room) {
+  if (!simulation_limits_) return true;
+  const auto& limits = *simulation_limits_;
+  const bool full = crystal_room ? crystal_rooms_.size() >= limits.crystal_rooms
+                                 : termite_mounds_.size() >= limits.termite_mounds;
+  if (full || usage_.global_pressure || private_starts_ >= limits.private_starts) {
+    ++usage_.denied_starts;
+    return false;
+  }
+  // Charge before allocating, including failed attempts. Existing rooms and
+  // return transfers never consume this allowance.
+  ++private_starts_;
+  return true;
+}
+
 world::WorldInstance* WorldRouter::ensure_world(const std::string& map) {
   if (map == "crystal_room" || map.starts_with("crystal_room:")) {
     return nullptr;
@@ -568,6 +618,7 @@ world::WorldInstance* WorldRouter::ensure_world(const std::string& map) {
   auto instance = std::make_unique<world::WorldInstance>(core::WorldInstanceId(next_instance_++),
       resource->second, seed_source_ ? seed_source_() : 1, catalog_);
   instance->share_spawn_settings(primary_);
+  prepare_population(*instance);
   if (wall_clock_) {
     instance->set_wall_clock(wall_clock_);
   }
@@ -585,11 +636,12 @@ world::WorldInstance* WorldRouter::ensure_crystal_room(core::AccountId account) 
     return found->second;
   }
   const auto resource = maps_.find("crystal_room");
-  if (resource == maps_.end()) return nullptr;
+  if (resource == maps_.end() || !admit_private_world(true)) return nullptr;
   auto instance = std::make_unique<world::WorldInstance>(
       core::WorldInstanceId(next_instance_++), resource->second,
       seed_source_ ? seed_source_() : account.value(), catalog_);
   instance->share_spawn_settings(primary_);
+  prepare_population(*instance);
   if (initializer_) initializer_(*instance);
   auto* result = instance.get();
   const auto route = "crystal_room:" + std::to_string(account.value());
@@ -967,6 +1019,8 @@ void WorldRouter::begin_step(double dt) {
   if (!(dt > 0) || !std::isfinite(dt) || dt > 1.0 || stepping_) {
     throw std::invalid_argument("Router step requires a bounded interval and no active step");
   }
+  private_starts_ = 0;
+  measure_population();
   stepping_ = true;
 }
 void WorldRouter::simulate_step(double dt,

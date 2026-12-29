@@ -11,6 +11,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace florr::world {
@@ -250,6 +251,8 @@ void WorldInstance::update_spawn_areas() {
     return;
   }
 
+  if (!population_budget_.allow_refill(store_.size(), drops_.size())) return;
+
   struct SpawnPlayer {
     core::Vec2 position;
     double luck;
@@ -275,8 +278,14 @@ void WorldInstance::update_spawn_areas() {
     return area.point_spawn && area.mobs.size() == 1 &&
            area.mobs.front().map_object == MapObjectKind::target_dummy;
   };
+  // Resume after the last budget-limited area. An ordinary pass keeps the
+  // original dummy-first order and consumes exactly the same random draws.
+  const auto start = std::exchange(next_refill_area_, 0);
+  bool deferred = false;
   for (const bool dummy_pass : {true, false}) {
-    for (std::size_t index = 0; index < spawn_slots_.size(); ++index) {
+    for (std::size_t offset = 0; !deferred && offset < spawn_slots_.size(); ++offset) {
+      const auto index = start + offset < spawn_slots_.size()
+                             ? start + offset : start + offset - spawn_slots_.size();
       auto& slot = spawn_slots_[index];
       const auto& area = *slot.area;
       if (fixed_dummy_area(area) != dummy_pass) {
@@ -299,6 +308,10 @@ void WorldInstance::update_spawn_areas() {
 
     while (slot.population < slot.capacity && population < maximum_ecology_mobs &&
            store_.size() < maximum_entities - maximum_drops) {
+      if (!population_budget_.allow_refill(store_.size(), drops_.size())) {
+        deferred = true;
+        break;
+      }
       double roll = rng_.unit(core::RngStream::ecology) * total;
       const auto choice = std::ranges::find_if(area.mobs, [&roll](const auto& mob) {
         if (roll < mob.weight) {
@@ -325,6 +338,14 @@ void WorldInstance::update_spawn_areas() {
       bool spawned = false;
       bool supported = true;
       for (int attempt = 0; attempt < 32 && !spawned; ++attempt) {
+        if (population_budget_.enabled) {
+          if (population_budget_.placements >= population_budget_.limits.placement_attempts) {
+            ++population_budget_.deferred_refills;
+            deferred = true;
+            break;
+          }
+          ++population_budget_.placements;
+        }
         ++slot.attempted_positions;
         core::Vec2 position = area.points.front();
         if (!area.point_spawn) {
@@ -432,13 +453,18 @@ void WorldInstance::update_spawn_areas() {
         }
       }
       if (!spawned) {
+        if (deferred) break;
         if (supported) {
           ++slot.blocked_attempts;
         }
         break;
       }
     }
-    if (slot.population >= slot.capacity) {
+    if (deferred) {
+      // A work budget is not a failed placement. Avoid the normal retry delay.
+      slot.next_spawn = elapsed_;
+      next_refill_area_ = (index + 1) % spawn_slots_.size();
+    } else if (slot.population >= slot.capacity) {
       slot.next_spawn = elapsed_ + area.extra_spawn_delay;
     }
     }
@@ -703,6 +729,10 @@ WorldInstance::AdminSpawnBatch WorldInstance::spawn_mobs_at_tracked(
     const auto required = static_cast<std::size_t>(
         std::max(1, catalog_->mob_behavior(kind).segment_count));
     if (store_.size() + required > maximum_entities) break;
+    if (!population_budget_.available(store_.size(), drops_.size())) {
+      ++population_budget_.refused_admin;
+      break;
+    }
     const auto entity = spawn_mob_near(kind, rarity, position);
     if (!entity.valid()) break;
     if (auto* spawned_body = store_.find(entity);

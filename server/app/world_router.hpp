@@ -2,6 +2,7 @@
 
 #include "app/performance.hpp"
 #include "app/session_limits.hpp"
+#include "app/simulation_limits.hpp"
 #include "core/clock.hpp"
 #include "world/world_instance.hpp"
 
@@ -80,6 +81,9 @@ class WorldRouter {
   bool rift_destination(core::AccountId account, core::ConnectionId connection, bool victory);
   void register_map(std::shared_ptr<const world::GardenMap> map);
   void set_initializer(std::function<void(world::WorldInstance&)> initializer);
+  void set_simulation_limits(SimulationLimits limits);
+  [[nodiscard]] const SimulationUsage& simulation_usage() const { return usage_; }
+  [[nodiscard]] bool simulation_limited() const { return simulation_limits_.has_value(); }
   [[nodiscard]] world::WorldInstance* find_world(std::string_view map) const;
   // Administrative mutations run between simulation steps on the host thread.
   [[nodiscard]] world::WorldInstance* admin_world(const std::string& map);
@@ -151,6 +155,9 @@ class WorldRouter {
   world::WorldInstance* ensure_world(const std::string& map);
   world::WorldInstance* ensure_crystal_room(core::AccountId account);
   void prune_private_worlds();
+  bool admit_private_world(bool crystal_room);
+  void prepare_population(world::WorldInstance& instance) const;
+  void measure_population();
   TransferOperation transfer_to(core::AccountId account, core::ConnectionId connection,
                                 core::LifeId expected_life, std::string destination,
                                 std::string destination_point, std::string key,
@@ -173,6 +180,9 @@ class WorldRouter {
     std::map<core::LifeId, core::AccountId> participants;
   };
   TermiteMound* open_termite_mound(world::WorldInstance& source, core::EntityId entrance);
+  std::optional<SimulationLimits> simulation_limits_;
+  SimulationUsage usage_;
+  std::size_t private_starts_{};
   std::map<core::EntityId, double> failed_mound_opens_;
   static std::optional<core::Vec2> safe_point(const world::GardenMap& map, core::Vec2 origin);
   world::WorldInstance& primary_;

@@ -19,11 +19,12 @@ WorldRouter::TermiteMound* WorldRouter::open_termite_mound(
   const int tier = world::client_rarity(mound->rarity);
   const auto name = "ant_hole" + std::to_string(5 - std::clamp(tier - 2, 0, 4));
   const auto resource = mound_maps_.find(name);
-  if (resource == mound_maps_.end()) return nullptr;
+  if (resource == mound_maps_.end() || !admit_private_world(false)) return nullptr;
   const auto id = core::WorldInstanceId(next_instance_++);
   auto instance = std::make_unique<world::WorldInstance>(id, resource->second,
       seed_source_ ? seed_source_() : id.value(), catalog_);
   instance->share_spawn_settings(primary_);
+  prepare_population(*instance);
   if (initializer_) initializer_(*instance);
   if (!instance->populate_termite_mound(mound->rarity)) {
     failed_mound_opens_[entrance] = source.elapsed() + 2.0;
@@ -100,9 +101,18 @@ void WorldRouter::update_termite_mounds() {
           catalog_->mob_behavior(world::Mob::termite_mound).mechanic("selfDestructSeconds", 600);
     }
   }
+  // An interior that never admitted a player has no session references.
+  if (!entries.empty()) std::erase_if(termite_mounds_, [&](const auto& entry) {
+    const auto& mound = entry.second;
+    if (mound.deadline != 0) return false;
+    failed_mound_opens_[mound.entrance] = mound.source->elapsed() + 2.0;
+    worlds_.erase(mound.route);
+    mound_sources_.erase(mound.interior);
+    owned_.erase(mound.route);
+    return true;
+  });
   for (auto& [id, mound] : termite_mounds_) {
     (void)id;
-    if (mound.finished || mound.deadline == 0) continue;
     for (const auto& [account, player] : mound.interior->players().present()) {
       if (world_for(account) == mound.interior && player.life.valid()) {
         mound.participants[player.life] = account;
@@ -201,6 +211,9 @@ void WorldRouter::update_termite_mounds() {
       mound.finished = true;
     }
   }
+  // Release the active slot, keeping the existing stable address for sessions
+  // still publishing their return to the exterior.
+  std::erase_if(termite_mounds_, [](const auto& entry) { return entry.second.finished; });
 }
 
 }  // namespace florr::app

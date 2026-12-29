@@ -12,6 +12,7 @@
 #include "world/entities.hpp"
 #include "world/fixture_names.hpp"
 #include "world/garden_map.hpp"
+#include "world/population_budget.hpp"
 #include "world/talents.hpp"
 #include "world/tick_tasks.hpp"
 #include "world/level_stats.hpp"
@@ -212,6 +213,12 @@ class WorldInstance {
   void begin_pyramid_shift();
   core::EntityId spawn_map_pickup(core::Vec2 position);
   [[nodiscard]] std::uint64_t tick() const { return tick_; }
+  void set_population_limits(PopulationLimits limits, bool global_pressure) {
+    population_budget_.limits = limits;
+    population_budget_.enabled = true;
+    population_budget_.global_pressure = global_pressure;
+  }
+  [[nodiscard]] const PopulationBudget& population_budget() const { return population_budget_; }
   [[nodiscard]] const sim::EntityStore& bodies() const { return store_; }
   [[nodiscard]] sim::EntityStore& bodies() {
     interest_index_state_ = InterestIndex::unavailable;
@@ -1011,6 +1018,8 @@ class WorldInstance {
   };
   std::vector<MapSpawnArea> extra_spawn_areas_;
   std::vector<SpawnSlot> spawn_slots_;
+  PopulationBudget population_budget_;
+  std::size_t next_refill_area_{};
   const core::WallClock* wall_clock_{};
   std::optional<std::int64_t> hel_sacrifice_day_;
   std::int64_t hel_sacrifice_spawn_at_{};

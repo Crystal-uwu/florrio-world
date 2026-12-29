@@ -153,6 +153,67 @@ void entrance_and_private_population() {
         "waiting inside must not grow the finite population or spawn Overminds outside");
 }
 
+void private_room_budget(std::size_t threads) {
+  const auto limits = app::SimulationLimits::parse(
+      R"({"privateStarts":1,"crystalRooms":2,"termiteMounds":1})");
+  Fixture fixture(threads);
+  auto& router = fixture.router;
+  router.set_simulation_limits(limits);
+  const auto room = [&](std::uint64_t n) {
+    return router.restore_map(core::AccountId(n), "crystal_room");
+  };
+  check(room(10) && room(10) && !room(11), "reuse must not cost a new private start");
+  router.step(.001);
+  check(room(11) && !room(12), "start allowance must recover next step");
+  router.step(.001);
+  check(!room(12) && !router.find_world("crystal_room:12") &&
+            router.simulation_usage().crystal_rooms == 2, "reject before allocating a third room");
+  router.reset_document(core::AccountId(10), "jungle");
+  router.step(.001);
+  check(room(12) && router.simulation_usage().denied_starts == 3, "reuse the retired slot");
+
+  fixture.join(1);
+  const auto first = fixture.mound();
+  auto& shared = fixture.enter(1, first);
+  fixture.join(2);
+  check(&fixture.enter(2, first) == &shared, "an existing mound stays accessible at capacity");
+  fixture.join(3);
+  const auto other = fixture.mound(w::Rarity::rare, {4500, 4500});
+  fixture.outside.bodies().find(fixture.player(3, fixture.outside).body)->position =
+      fixture.outside.bodies().find(other)->position;
+  router.step(.001);
+  check(router.world_for(core::AccountId(3)) == &fixture.outside &&
+            router.simulation_usage().termite_mounds == 1 &&
+            router.simulation_usage().denied_starts == 4, "refusal preserves the source player");
+  fixture.outside.erase_entity(first);
+  router.step(.001);
+  router.step(.001);
+  check(router.world_for(core::AccountId(3)) != &fixture.outside,
+        "a waiting player can enter after the first mound closes");
+}
+
+void simulation_pressure() {
+  for (const auto bad : {R"({"mapEntities":0})", R"({"totalEntities":-1})",
+                         R"({"privateStarts":2.5})", R"({"unknown":1})"}) {
+    bool rejected{};
+    try { (void)app::SimulationLimits::parse(bad); }
+    catch (const std::exception&) { rejected = true; }
+    check(rejected, "invalid simulation settings must fail at startup");
+  }
+  Fixture fixture(2);
+  auto& router = fixture.router;
+  router.set_simulation_limits(app::SimulationLimits::parse(R"({"totalEntities":1})"));
+  const auto drop = fixture.outside.spawn_drop(w::Petal::soil, w::Rarity::rare, {500, 500});
+  router.step(.001);
+  check(router.simulation_usage().global_pressure && router.simulation_usage().drops == 1 &&
+            !router.restore_map(core::AccountId(1), "crystal_room"),
+        "server pressure closes new private admissions");
+  fixture.outside.erase_entity(drop);
+  router.step(.001);
+  check(!router.simulation_usage().global_pressure &&
+            router.restore_map(core::AccountId(1), "crystal_room"), "global pressure recovers");
+}
+
 void private_performance_groups(std::size_t threads) {
   Fixture fixture(threads);
   fixture.join(1);
@@ -391,6 +452,9 @@ void allied_termite_summons_and_blocked_return_still_burst() {
 int main() {
   try {
     entrance_and_private_population();
+    simulation_pressure();
+    private_room_budget(1);
+    private_room_budget(2);
     private_performance_groups(1);
     private_performance_groups(2);
     clearing_returns_players_and_private_drops();

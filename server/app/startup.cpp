@@ -275,6 +275,19 @@ std::string performance_record(const HealthMetrics& metrics, const TimingSummary
     }
     maps += core::quote_json(route) + ":" + timing_record(summary);
   }
+  std::string simulation;
+  if (phases.simulation) {
+    const auto& usage = *phases.simulation;
+    simulation = ",\"simulationBudget\":{\"entities\":" + std::to_string(usage.entities) +
+        ",\"drops\":" + std::to_string(usage.drops) +
+        ",\"crystalRooms\":" + std::to_string(usage.crystal_rooms) +
+        ",\"termiteMounds\":" + std::to_string(usage.termite_mounds) +
+        ",\"globalPressure\":" + (usage.global_pressure ? "true" : "false") +
+        ",\"deniedStarts\":" + std::to_string(usage.denied_starts) +
+        ",\"deferredRefills\":" + std::to_string(usage.deferred_refills) +
+        ",\"refusedSummons\":" + std::to_string(usage.refused_summons) +
+        ",\"refusedAdminSpawns\":" + std::to_string(usage.refused_admin) + "}";
+  }
   return "{\"windowMs\":" +
          std::to_string(
              std::chrono::duration_cast<std::chrono::milliseconds>(TimingWindow::window).count()) +
@@ -300,7 +313,7 @@ std::string performance_record(const HealthMetrics& metrics, const TimingSummary
          ",\"snapshotEntities\":" + std::to_string(phases.snapshot_entities) +
          ",\"snapshotOwnedBytesEstimate\":" + std::to_string(phases.snapshot_bytes) +
          ",\"boundaryQueuePeak\":" + std::to_string(phases.boundary_queue_peak) + "}" +
-         ",\"aoi\":" + timing_record(phases.aoi) +
+         simulation + ",\"aoi\":" + timing_record(phases.aoi) +
          ",\"snapshotEncoding\":" + timing_record(phases.encoding) + ",\"maps\":{" + maps + "}}";
 }
 
